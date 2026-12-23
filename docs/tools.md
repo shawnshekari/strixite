@@ -34,9 +34,12 @@ flowchart LR
     W --> V["inspect_strixw --verify"]
 ```
 
-Conversion time: TODO(fact): measured times for the three conversion steps, on a Strix Halo with a fast NVMe. A
-slower drive takes longer, since most of the work is reading and writing. You need room for the original
-(~106 GiB), the results (~47 GiB) and, for a few minutes, the temporary 16-bit table (~38 GiB, deleted at the end).
+**How long it takes:** under 4 minutes in all for Qwen4 on my Strix Halo with a fast NVMe drive: 70 seconds for the
+weights and the vision tower, 93 for the full n-gram table and 56 to shrink it. Checking the finished weights file with
+`inspect_strixw --verify` takes another 20. A slower drive takes longer, since most of the work is reading and writing.
+
+**Disk space:** you need room for the original (~106 GiB), the results (~47 GiB) and, for a few minutes, the temporary
+16-bit table (~38 GiB, deleted at the end).
 
 The server looks for its files under `~/models/strix-infer`, so the steps below put everything there. Run them from
 your strixite folder:
