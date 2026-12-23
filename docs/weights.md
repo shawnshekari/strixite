@@ -171,8 +171,9 @@ At run time, the math is done in 32-bit floats and activations are stored in BF1
 
 ### How much accuracy it costs
 
-This is Flash-Next's. From my quantization study: the original model's own forward pass in full precision, with each weight class rounded
-exactly as the converter does it, compared with the full-precision outputs on three prompts (short, long, chat):
+This is Flash-Next's. From my quantization study: the original model's own forward pass in full precision, with each
+weight class rounded exactly as the converter does it, compared with the full-precision outputs on three prompts
+(short, long, chat):
 
 | layout | agrees with full precision (top token, of 242 positions) | mean KL divergence |
 |---|---|---|
