@@ -28,7 +28,47 @@ conversation grows. Written from scratch for one chip.
 
 All on one AMD Strix Halo with 128 GB.
 
-@@Q4TABLE
+## New in v0.8.0
+
+**Qwen4-35B-A3B is the new default model**, converted from Qwen's official weights. Next to Flash-Next on the same
+machine, it reads prompts about @@PREFILL_RATIO times as fast and writes @@DECODE_GAIN faster:
+
+![Qwen4-35B-A3B](https://img.shields.io/badge/Qwen4--35B--A3B-58a6ff)
+![Qwen3.8-Flash-Next](https://img.shields.io/badge/Qwen3.8--Flash--Next-ff7b72)
+
+```mermaid
+%%{init: {"theme": "base", "themeVariables": {"xyChart": {"backgroundColor": "#0b0f14", "titleColor": "#e6edf3", "xAxisLabelColor": "#c9d1d9", "yAxisLabelColor": "#c9d1d9", "xAxisTitleColor": "#c9d1d9", "yAxisTitleColor": "#c9d1d9", "xAxisLineColor": "#3b4552", "yAxisLineColor": "#3b4552", "xAxisTickColor": "#3b4552", "yAxisTickColor": "#3b4552", "plotColorPalette": "#58a6ff, #ff7b72"}}}}%%
+xychart-beta
+    title "Prefill (tokens/s)"
+    x-axis ["32k", "120k", "250k", "350k", "481k"]
+    y-axis "tokens/s" 0 --> 3500
+    line [@@Q4P]
+    line [1845, 1783, 1692, 1672, 1618]
+```
+
+```mermaid
+%%{init: {"theme": "base", "themeVariables": {"xyChart": {"backgroundColor": "#0b0f14", "titleColor": "#e6edf3", "xAxisLabelColor": "#c9d1d9", "yAxisLabelColor": "#c9d1d9", "xAxisTitleColor": "#c9d1d9", "yAxisTitleColor": "#c9d1d9", "xAxisLineColor": "#3b4552", "yAxisLineColor": "#3b4552", "xAxisTickColor": "#3b4552", "yAxisTickColor": "#3b4552", "plotColorPalette": "#58a6ff, #ff7b72"}}}}%%
+xychart-beta
+    title "Decode (tokens/s)"
+    x-axis ["32k", "120k", "250k", "350k", "481k"]
+    y-axis "tokens/s" 0 --> 80
+    line [@@Q4D]
+    line [59.5, 59.9, 57.7, 58.6, 55.9]
+```
+
+Prefill is how fast the server reads a prompt, and decode is how fast it writes the answer. Both models were measured
+the same way: one request at a time, a fresh prompt at each length, the median of two runs. Qwen4 ran on v0.8.0 and
+Flash-Next on v0.7.0. The difference comes from the model, not from a faster engine: Qwen4 is much smaller, so there
+is less to read from memory for every token.
+
+Also new:
+
+- **The Responses API** at `/v1/responses`, over HTTP and WebSocket. Over a WebSocket, a client sends only what's new
+  in each step instead of the whole conversation ([details](docs/server.md)).
+- **One conversation of up to 1M tokens**, if you'd rather have that than two of 512k
+  ([how](docs/memory.md#slots-conversations-at-once)).
+- **Images on any slot**, so a second conversation with images no longer waits for the first one to finish.
+- **Flash-Next still works** with the files you already have: [Upgrading](docs/upgrading.md#stay-on-flash-next).
 
 <details>
 <summary><b>Qwen3.8-Flash-Next: speed by release, v0.1.0 to v0.7.0</b></summary>
