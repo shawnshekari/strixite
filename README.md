@@ -6,7 +6,7 @@
   <a href="https://huggingface.co/wemoh/Qwen4-35B-A3B-strixw"><img alt="Weights on Hugging Face" src="https://img.shields.io/badge/weights-Hugging%20Face-ffcc4d"></a>
 </p>
 
-<h2 align="center">@@HEADLINE</h2>
+<h2 align="center">~70 tokens/s at any depth from 32k to 480k tokens, on one AMD Strix Halo</h2>
 
 <p align="center">
 Qwen4-35B-A3B in 8-bit, two conversations of 512k tokens at once or one of 1M, and decode speed that holds up as the<br>
@@ -20,8 +20,8 @@ conversation grows. Written from scratch for one chip.
 
 |  | Qwen4-35B-A3B (default) | Qwen3.8-Flash-Next |
 |---|---|---|
-| **Decode** | @@Q4DECODE | ~52-56 tokens/s (median) in real agent use, flat from 0 to 490k context |
-| **Prefill** | @@Q4PREFILL | ~1,460 tokens/s over a real 461k-token conversation |
+| **Decode** | ~70 tokens/s from 32k to 481k of context; ~60 replaying real coding-agent requests | ~52-56 tokens/s (median) in real agent use, flat from 0 to 490k context |
+| **Prefill** | ~3,190 tokens/s on a 32k prompt, ~2,620 on a 481k one | ~1,460 tokens/s over a real 461k-token conversation |
 | **Context** | 512k tokens in each of two slots, or 1M in one | 512k tokens |
 | **Weights** | 35 GiB, 8-bit | 66 GiB, 4- and 8-bit |
 | **Agent tasks** | @@Q4AGENT | 19 / 19 on terminal-bench-mini's core suite |
@@ -31,7 +31,8 @@ All on one AMD Strix Halo with 128 GB.
 ## New in v0.8.0
 
 **Qwen4-35B-A3B is the new default model**, converted from Qwen's official weights. Next to Flash-Next on the same
-machine, it reads prompts about @@PREFILL_RATIO times as fast and writes @@DECODE_GAIN faster:
+machine, it reads prompts about 1.6 to 1.7 times as fast and writes 16 to 27%
+faster:
 
 ![Qwen4-35B-A3B](https://img.shields.io/badge/Qwen4--35B--A3B-58a6ff)
 ![Qwen3.8-Flash-Next](https://img.shields.io/badge/Qwen3.8--Flash--Next-ff7b72)
@@ -42,7 +43,7 @@ xychart-beta
     title "Prefill (tokens/s)"
     x-axis ["32k", "120k", "250k", "350k", "481k"]
     y-axis "tokens/s" 0 --> 3500
-    line [@@Q4P]
+    line [3187, 3046, 2863, 2753, 2625]
     line [1845, 1783, 1692, 1672, 1618]
 ```
 
@@ -52,7 +53,7 @@ xychart-beta
     title "Decode (tokens/s)"
     x-axis ["32k", "120k", "250k", "350k", "481k"]
     y-axis "tokens/s" 0 --> 80
-    line [@@Q4D]
+    line [69.3, 71.8, 70.5, 69.9, 71.1]
     line [59.5, 59.9, 57.7, 58.6, 55.9]
 ```
 
@@ -211,7 +212,7 @@ The server looks for the weights, tokenizer and n-gram table in `~/models/strix-
 Set `STRIX_MODELS_DIR` to that directory (e.g. `export STRIX_MODELS_DIR=/data/models/strixw`), and every default path
 follows it - including the prompt cache's directory.
 
-**5. Run the server.** It loads in @@LOAD and serves an OpenAI-compatible API on port 5300:
+**5. Run the server.** It loads in about 12 seconds (longer the first time after a reboot) and serves an OpenAI-compatible API on port 5300:
 
 ```sh
 build/strix/strix_server --config deploy/strix-server.conf
