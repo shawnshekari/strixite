@@ -31,8 +31,7 @@ All on one AMD Strix Halo with 128 GB.
 ## New in v0.8.0
 
 **Qwen4-35B-A3B is the new default model**, converted from Qwen's official weights. Next to Flash-Next on the same
-machine, it reads prompts about 1.6 to 1.7 times as fast and writes 16 to 27%
-faster:
+machine, it reads prompts 1.6 to 1.7 times as fast and writes 16 to 27% faster:
 
 ![Qwen4-35B-A3B](https://img.shields.io/badge/Qwen4--35B--A3B-58a6ff)
 ![Qwen3.8-Flash-Next](https://img.shields.io/badge/Qwen3.8--Flash--Next-ff7b72)
@@ -59,8 +58,8 @@ xychart-beta
 
 Prefill is how fast the server reads a prompt, and decode is how fast it writes the answer. Both models were measured
 the same way: one request at a time, a fresh prompt at each length, the median of two runs. Qwen4 ran on v0.8.0 and
-Flash-Next on v0.7.0. @@FN_ON_V08 Qwen4 is the smaller model, with fewer and narrower layers, so each token takes less
-work.
+Flash-Next on v0.7.0. Flash-Next runs at the same speed on v0.8.0. Qwen4 is the smaller model, with fewer and narrower
+layers, so each token takes less work.
 
 Also new:
 
