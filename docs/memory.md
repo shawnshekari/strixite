@@ -169,11 +169,13 @@ line printed the number *after* the hold and still called it MemAvailable, so do
 ## Slots: conversations at once
 
 `total-slots` (2 by default, up to 8) is how many conversations the server runs at the same time. A slot is one
-conversation's home: its state at the full context, its K/V, its MTP chain. Slots mean an agent and its subagents,
-or you and the agent, without switching - each decode step of all slots runs as one batched forward, so the weights
-are read once for all of them and two conversations generate nearly twice what one does. Deep conversations pair best
-(two 512k slots are the shipped default); shallow ones run in crowds - [the recipe table](#more-conversations-at-once)
-shows how many fit.
+conversation's home: its state at the full context, its K/V, its MTP chain. Slots mean an agent and its subagents, or
+you and the agent, without switching. When several conversations write at once, each step of all of them runs as one
+batch on the GPU, so the weights are read once for all of them. That makes sharing fair, but not free: two
+conversations writing at the same moment get between the same and about a third more tokens per second in total than
+one alone, so each runs at roughly half to two thirds of its own speed. What slots save is waiting: neither
+conversation has to finish before the other can start. [The recipe table](#more-conversations-at-once) shows how many
+fit.
 
 What a slot costs: about 0.6 GiB fixed (state and work buffers) at startup, and K/V memory only as its conversation
 grows - the slot's full K/V is reserved as address space and backed page by page. Startup commits RAM for **one**
