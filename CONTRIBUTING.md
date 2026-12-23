@@ -40,5 +40,6 @@ wrong explanation costs us both time, even when the idea itself is good.
 
 ## Scope
 
-strixite targets one chip and one model: AMD Strix Halo (gfx1151) on Linux, and Qwen3.8-Flash-Next. I can't take on
-ports to other platforms or models here, but forks are very welcome (see [Platform](README.md#platform)).
+strixite targets one chip and one model family: AMD Strix Halo (gfx1151) on Linux, and Qwen4-35B-A3B and
+Qwen3.8-Flash-Next. I can't take on ports to other platforms or models here, but forks are very welcome (see
+[Platform](README.md#platform)).

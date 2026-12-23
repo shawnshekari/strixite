@@ -72,13 +72,16 @@ dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
 ```
 
-## Model weights - Qwen Community License 1.0
+## Model weights - Apache 2.0 and Qwen Community License 1.0
 
-The model weights strixite runs are not in this repository. They are a derivative of
-[Qwen/Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next), published separately at
-[wemoh/Qwen3.8-Flash-Next-strixw](https://huggingface.co/wemoh/Qwen3.8-Flash-Next-strixw) under the Qwen Community
-License 1.0, together with that license's full text and the tokenizer / configuration files copied from the original
-checkpoint.
+The model weights strixite runs are not in this repository. They are derivatives of two Qwen models, published
+separately:
+
+- [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), Apache 2.0 - published at
+  [wemoh/Qwen4-35B-A3B-strixw](https://huggingface.co/wemoh/Qwen4-35B-A3B-strixw).
+- [Qwen/Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next), Qwen Community License 1.0 - published
+  at [wemoh/Qwen3.8-Flash-Next-strixw](https://huggingface.co/wemoh/Qwen3.8-Flash-Next-strixw), together with that
+  license's full text and the tokenizer / configuration files copied from the original checkpoint.
 
 ## Build and test dependencies
 

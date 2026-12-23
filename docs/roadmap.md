@@ -51,8 +51,6 @@ Ideas I want, but that wait for evidence that they're worth their cost, or for t
   instead of turning it off.
 - **Smaller state**: the 8-bit KV cache shipped in v0.4.0; a BF16 recurrent state is next - more room for the
   prompt cache, if quality holds.
-- **Responses API over WebSocket** ([#9](https://github.com/shawnshekari/strixite/issues/9)): a client sends each
-  step's new items instead of the whole history, so long agent sessions upload and parse far less.
 - **Calibrated 4-bit weights**: same size, possibly better quality - a new weights release if it measures better.
 - **Easier setup**: a `models-dir` setting next to the `STRIX_MODELS_DIR` variable, and a one-command build per
   distribution.
@@ -61,7 +59,7 @@ Ideas I want, but that wait for evidence that they're worth their cost, or for t
 
 - **Other GPUs, other operating systems, a CPU fallback.** strixite is written for one chip (gfx1151) and tested on
   one machine; a fallback would hide the bugs it should surface. Forks are welcome.
-- **Other models**, for now - every kernel is written for this model's architecture.
+- **Other models**, for now - every kernel is written for this model family.
 - **Prebuilt binaries** beyond the container image.
 
 ## Helping
