@@ -15,6 +15,7 @@ does to stay out of trouble, and which settings to change for your machine.
 | dedicated to strixite, headless | nothing - the defaults are for you |
 | also your desktop (browser, IDE, ...) | `prompt-cache-ram-margin-gib = 8` in `deploy/strix-server.conf`, and with Qwen3.8-Flash-Next also `capacity = 262144` |
 | also runs another model | often nothing with Qwen4; otherwise lower `capacity` until the startup check passes - [worked example below](#another-model-next-to-strixite) |
+| 96 GB instead of 128 | nothing in the settings with Qwen4, but use [these kernel parameters](#a-96-gb-machine) |
 | you'd rather not think about it | `low-memory = adapt`: the server starts anyway and turns its caches down, telling you what each step costs |
 
 ## Why memory needs care on a Strix Halo
@@ -207,6 +208,30 @@ another 7 GiB.
 
 With Qwen3.8-Flash-Next, set `capacity = 262144` too: most agent sessions never go past 256k tokens, and the defaults
 leave the desktop too little.
+
+### A 96 GB machine
+
+**With Qwen4, the default settings fit**: two conversations of 512k tokens, with room left for the prompt cache. With
+Qwen3.8-Flash-Next they never did.
+
+I don't have a 96 GB machine, so I tested this by holding 32 GiB of mine in another program, which left 87 GiB available
+before the start. With the shipped settings:
+
+| | |
+|---|---|
+| left after loading and the K/V hold | 25.5 GiB (the check needs 12.0) |
+| room for the prompt cache, above the margin | about 20 GiB |
+| speed at 32k and 120k tokens | the same as with all 128 GB: prefill 3,166 and 2,994 tokens/s, decode about 70 |
+| going back to six earlier conversations of ~35k tokens each | all six still in RAM; first token in 0.4 to 0.7 s, instead of 10 to 12 s for reading them again |
+
+The kernel parameters are different, because the ones in the Quick start are for 128 GB. A user with a 96 GB machine
+ran strixite with `amdgpu.gttsize=94208` ([#8](https://github.com/shawnshekari/strixite/issues/8)), which lets the GPU
+use up to 92 GiB. Use that instead of `amdgpu.gttsize=126976 ttm.pages_limit=32505856`.
+
+If you also run a desktop on it, `capacity = 262144` frees about 7 GiB more. If you stay on Qwen3.8-Flash-Next, the
+settings that worked for people are in [#8](https://github.com/shawnshekari/strixite/issues/8) and
+[#13](https://github.com/shawnshekari/strixite/issues/13). If you try Qwen4 on a real 96 GB machine, I'd like to hear
+how it goes.
 
 ### Another model next to strixite
 

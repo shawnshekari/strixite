@@ -30,6 +30,8 @@ step 1) and reboot:
 amdgpu.gttsize=126976 ttm.pages_limit=32505856 amd_iommu=off
 ```
 
+On a 96 GB machine, use [these](memory.md#a-96-gb-machine) instead.
+
 Check: `cat /sys/class/drm/card*/device/mem_info_gtt_total` should report ~124 GiB (133,143,986,176 bytes).
 
 **Install podman** (or docker) from your distribution: `sudo dnf install podman` on Fedora, `sudo apt install

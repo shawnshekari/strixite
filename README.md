@@ -160,7 +160,8 @@ reference derived from the model's spec.
 distribution with podman or docker: [Run strixite in a container](docs/container.md). The steps below build it from
 source.
 
-You need an AMD Strix Halo machine with 128 GB of memory running Linux, and a fast NVMe drive with ~50 GB free for
+You need an AMD Strix Halo machine with 128 GB of memory (or 96 GB, with
+[different kernel parameters](docs/memory.md#a-96-gb-machine)) running Linux, and a fast NVMe drive with ~50 GB free for
 the weights, plus room for the prompt cache (capped at 128 GiB, and it never leaves less than 32 GiB free).
 
 > [!NOTE]
@@ -249,7 +250,8 @@ passed every test and still starved the GPU, found with a profiler trace. Every 
 
 ## Platform
 
-strixite runs on **Linux with an AMD Strix Halo (gfx1151) and 128 GB of memory**, tested on Fedora 43. It's built
+strixite runs on **Linux with an AMD Strix Halo (gfx1151) and 128 GB of memory**, tested on Fedora 43. Qwen4 also
+fits in [96 GB](docs/memory.md#a-96-gb-machine), which I could only simulate. It's built
 and tested by one person on one machine, so that's the only setup I can promise works; Windows and macOS aren't
 supported, and I don't plan to add them. I can't take on ports to other platforms here, but forks are very welcome.
 
