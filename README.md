@@ -58,8 +58,8 @@ xychart-beta
 
 Prefill is how fast the server reads a prompt, and decode is how fast it writes the answer. Both models were measured
 the same way: one request at a time, a fresh prompt at each length, the median of two runs. Qwen4 ran on v0.8.0 and
-Flash-Next on v0.7.0. The difference comes from the model, not from a faster engine: Qwen4 is much smaller, so there
-is less to read from memory for every token.
+Flash-Next on v0.7.0. @@FN_ON_V08 Qwen4 is the smaller model, with fewer and narrower layers, so each token takes less
+work.
 
 Also new:
 
