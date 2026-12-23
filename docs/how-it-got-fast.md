@@ -1,5 +1,9 @@
 # How strixite got fast
 
+> **This page is about Qwen3.8-Flash-Next**, the model strixite was built around and served until v0.7.1. From v0.8.0
+> the default is Qwen4-35B-A3B, which has the same architecture at a smaller size, so the same five ideas apply. The
+> numbers below are Flash-Next's; Qwen4's are in the [README](../README.md).
+
 strixite runs Qwen3.8-Flash-Next - a ~180B-parameter mixture-of-experts model - at ~47-50 tokens/s in real agentic
 coding sessions, and that speed stays flat from an empty context out to 492k tokens. This is how it got there: the
 handful of ideas that mattered, in the order they matter, with the numbers I measured along the way. It's the "why",

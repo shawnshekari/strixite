@@ -1,5 +1,49 @@
 # What quant is this?
 
+strixite serves two models, and each has its own published weights. This page covers both:
+[Qwen4-35B-A3B](#qwen4-35b-a3b), the default from v0.8.0 on, and [Qwen3.8-Flash-Next](#qwen38-flash-next).
+
+## Qwen4-35B-A3B
+
+The short answer:
+
+> **8-bit throughout, 8.37 bits per weight on average, 35 GiB**, plus a 4-bit n-gram table of 10.7 GiB. The token
+> embedding and the router stay 16-bit. No calibration: plain round-to-nearest.
+
+These are Qwen's official weights. I changed only the number format, with no fine-tuning or merging, and the
+[model card](https://huggingface.co/wemoh/Qwen4-35B-A3B-strixw) names the exact revision of Qwen's repository that
+they were made from.
+
+The numbers below are read from the published `weights.strixw` itself (`inspect_strixw` prints every tensor).
+
+| part of the model | parameters | share | format | bits per weight | size |
+|---|---|---|---|---|---|
+| routed and shared experts | 32.3 B | 90.1% | 8-bit, groups of 128 | 8.25 | 31.1 GiB |
+| linear attention (GDN) | 1.01 B | 2.8% | 8-bit, groups of 128 | 8.25 | 0.97 GiB |
+| MTP head (its own expert layer included) | 0.86 B | 2.4% | 8-bit, groups of 128 | 8.25 | 0.82 GiB |
+| LM head | 0.51 B | 1.4% | 8-bit, groups of 128 | 8.25 | 0.49 GiB |
+| hyper-connection mixes | 0.34 B | 1.0% | 8-bit, groups of 128 | 8.25 | 0.33 GiB |
+| full attention q / k / v and output | 0.29 B | 0.8% | 8-bit, groups of 128 | 8.25 | 0.27 GiB |
+| n-gram layer's key / value projection | 0.02 B | 0.1% | 8-bit, groups of 128 | 8.25 | 0.02 GiB |
+| token embedding | 0.51 B | 1.4% | BF16 | 16 | 0.95 GiB |
+| router | 0.02 B | 0.1% | BF16 | 16 | 0.04 GiB |
+| norms, convolution, small vectors | - | - | FP32 | 32 | 0.01 GiB |
+| **the weights file** | **35.9 B** | | | **8.37** | **35.0 GiB** |
+| n-gram table (separate file) | 20.5 B | | 4-bit rows, one BF16 scale per 32 values | 4.5 | 10.7 GiB |
+
+The vision tower is a separate file, `vision.strixw` (0.83 GiB, BF16), used for image input ([images](images.md)).
+
+**Why 8-bit this time, when Flash-Next's experts are 4-bit?** Because it fits. Flash-Next has 123 B parameters of
+experts, and at 8 bits they alone would fill the machine. Qwen4's experts are about a quarter of that, so all of them
+at 8 bits still leave room for two conversations of 512k tokens.
+
+**How much accuracy it costs:** @@ACCURACY
+
+The formats work the same way as Flash-Next's, which are [explained below](#the-formats-in-plain-words). `q8g128` is
+8-bit with groups of 128: 8 + 0.25 = 8.25 bits per weight.
+
+## Qwen3.8-Flash-Next
+
 The short answer people usually want:
 
 > **Mixed 4- and 8-bit, 4.41 bits per weight on average, 66 GiB** (plus an 8-bit n-gram table that stays on SSD).
@@ -10,7 +54,7 @@ The short answer people usually want:
 There's no single name for it, because different parts of the model get different formats on purpose. The rest of
 this page is the long answer: what each part gets and why, what the formats are, and how much accuracy it costs.
 
-## Where the bits go
+### Where the bits go
 
 The numbers below are read from the published `weights.strixw` itself (`inspect_strixw` prints every tensor).
 
@@ -44,7 +88,7 @@ flowchart LR
     T["n-gram table<br/>51 B params, 8-bit rows<br/>on SSD, a few rows per token"]
 ```
 
-## Why it's split this way
+### Why it's split this way
 
 Generating a token on this machine is limited by how many bytes of weights the GPU has to read, so bits cost speed
 only where they're read often:
@@ -64,7 +108,7 @@ only where they're read often:
   It lives on SSD and is read a few rows at a time, so its bit depth costs disk, not memory or speed. At 8 bits its
   error is below the rest of the model's own noise; it's half the size of the 16-bit original.
 
-## The formats, in plain words
+### The formats, in plain words
 
 - **4-bit, groups of 128 (`q4g128`)**: each weight is a whole number from 0 to 15. Every run of 128 weights along a
   row shares two 16-bit numbers, a scale and a minimum, and a weight is `code x scale + minimum`. The two shared
@@ -80,7 +124,7 @@ only where they're read often:
 
 At run time, the math is done in 32-bit floats and activations are stored in BF16; the KV cache is BF16.
 
-## How much accuracy it costs
+### How much accuracy it costs
 
 From my quantization study: the original model's own forward pass in full precision, with each weight class rounded
 exactly as the converter does it, compared with the full-precision outputs on three prompts (short, long, chat):
@@ -99,7 +143,7 @@ positions are within the noise of three prompts.
 Those numbers picked the candidates; the final choice was made by using them. I ran the candidates in real agentic
 coding work, where a layout that's slightly slower but noticeably smarter wins.
 
-## If you think in GGUF names
+### If you think in GGUF names
 
 The closest comparison is a 4-bit build that keeps every dense projection at 8 bits - Unsloth's GGUF builds of this
 model split it much the same way (experts at roughly 4.5 to 6 bits, every dense projection at 8). It isn't the same format, though: GGUF's
@@ -107,7 +151,7 @@ model split it much the same way (experts at roughly 4.5 to 6 bits, every dense 
 don't translate one to one. If someone needs one line: *"4-bit experts, 8-bit everything else, ~4.4 bits per weight
 on average, no imatrix."*
 
-## Making a different mix
+### Making a different mix
 
 The layout is a converter option, one entry per part of the model - more bits for accuracy, fewer for speed. How to
 build one, and the formats it accepts: [the tools](tools.md#convert_qwen4exp---make-the-weights-file).

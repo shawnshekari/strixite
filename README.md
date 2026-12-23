@@ -3,22 +3,35 @@
 <p align="center">
   <a href="LICENSE"><img alt="License: AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-6f42c1"></a>
   <img alt="Platform: Linux, AMD Strix Halo (gfx1151)" src="https://img.shields.io/badge/platform-Linux%20%C2%B7%20Strix%20Halo%20gfx1151-1abc9c">
-  <a href="https://huggingface.co/wemoh/Qwen3.8-Flash-Next-strixw"><img alt="Weights on Hugging Face" src="https://img.shields.io/badge/weights-Hugging%20Face-ffcc4d"></a>
+  <a href="https://huggingface.co/wemoh/Qwen4-35B-A3B-strixw"><img alt="Weights on Hugging Face" src="https://img.shields.io/badge/weights-Hugging%20Face-ffcc4d"></a>
 </p>
 
-<h2 align="center">Over 50 tokens/s at half a million tokens of context.<br>On one mini PC.</h2>
+<h2 align="center">@@HEADLINE</h2>
 
 <p align="center">
-A ~180B-parameter model, a 512k context window, and decode speed that doesn't fall off as the conversation grows -<br>
-measured in real agentic coding sessions, not a synthetic benchmark.
+Qwen4-35B-A3B in 8-bit, two conversations of 512k tokens at once or one of 1M, and decode speed that holds up as the<br>
+conversation grows. Written from scratch for one chip.
 </p>
 
-|  | on one AMD Strix Halo, 128 GB |
-|---|---|
-| **Decode, real agent use** | **~52-56 tokens/s (median), flat from 0 to 490k context** |
-| **Context** | **512k tokens** |
-| **Prefill** | **~1,460 tokens/s** over a real 461k-token conversation |
-| **Agent tasks** | **19 / 19** on terminal-bench-mini's core suite |
+> [!IMPORTANT]
+> **Already running strixite?** From v0.8.0 the default model is Qwen4-35B-A3B, which needs a new download (~47 GiB).
+> You can also stay on Qwen3.8-Flash-Next with the files you have. Read
+> **[Upgrading to v0.8.0](docs/upgrading.md)** before you update.
+
+|  | Qwen4-35B-A3B (default) | Qwen3.8-Flash-Next |
+|---|---|---|
+| **Decode** | @@Q4DECODE | ~52-56 tokens/s (median) in real agent use, flat from 0 to 490k context |
+| **Prefill** | @@Q4PREFILL | ~1,460 tokens/s over a real 461k-token conversation |
+| **Context** | 512k tokens in each of two slots, or 1M in one | 512k tokens |
+| **Weights** | 35 GiB, 8-bit | 66 GiB, 4- and 8-bit |
+| **Agent tasks** | @@Q4AGENT | 19 / 19 on terminal-bench-mini's core suite |
+
+All on one AMD Strix Halo with 128 GB.
+
+@@Q4TABLE
+
+<details>
+<summary><b>Qwen3.8-Flash-Next: speed by release, v0.1.0 to v0.7.0</b></summary>
 
 Speed by release as the context grows:
 ![v0.1.0](https://img.shields.io/badge/v0.1.0-6f42c1)
@@ -63,30 +76,34 @@ Each release measured the same way: one request at a time through the server, a 
 before v0.4.0 were measured at 32k and 120k only; v0.4.0's 250k-481k points are single runs, v0.5.0's to v0.7.0's are
 medians of two. The axes start near the data so the differences are visible.
 
+</details>
+
 > [!TIP]
-> **Curious how a mini PC runs a 180B-parameter model this fast?** No background needed:
+> **Curious how a mini PC runs models like these this fast?** No background needed:
 > [How strixite got fast](docs/how-it-got-fast.md) explains it in five simple ideas - smaller handwriting, guessing
 > ahead, and not reading the same book twice - then goes as deep as you want to follow.
 
 ## What it is
 
-strixite is an LLM inference engine I wrote from scratch in HIP for exactly one chip and one model:
+strixite is an LLM inference engine I wrote from scratch in HIP for exactly one chip and one model family:
 
 - **AMD Strix Halo** (Ryzen AI MAX+ 395 / Radeon 8060S, gfx1151) - the whole model on the iGPU, in unified memory
-- **Qwen3.8-Flash-Next** - a 512-expert MoE with Gated DeltaNet linear attention, sparse attention and a
-  51B-parameter n-gram table streamed from SSD, in ~66 GiB of 4/8-bit weights
+- **Qwen4-35B-A3B** - a 256-expert MoE with Gated DeltaNet linear attention, sparse attention and a 20B-parameter
+  n-gram table, in 35 GiB of 8-bit weights made from Qwen's official checkpoint
   ([what quant is this?](docs/weights.md))
+- **Qwen3.8-Flash-Next** - its larger 512-expert predecessor of the same architecture, in ~66 GiB of 4/8-bit weights.
+  It was strixite's only model up to v0.7.1 and [still works](docs/upgrading.md)
 
 No llama.cpp, no ggml, no vendor libraries underneath. Every kernel is hand-written and checked against a CPU
 reference derived from the model's spec.
 
 ## Features
 
-- **OpenAI-compatible server** - chat completions with streaming, tool calls, reasoning, structured output and
-  `logit_bias` ([what it accepts](docs/server.md))
+- **OpenAI-compatible server** - chat completions and the Responses API (over HTTP and WebSocket), with streaming,
+  tool calls, reasoning, structured output and `logit_bias` ([what it accepts](docs/server.md))
 - **Images** - PNG, JPEG, WebP, GIF, BMP and TGA in chat requests, from a separate ~0.9 GB file in the weights repo
   ([images](docs/images.md))
-- **Multi-token prediction** - the model's own draft head, up to 7 tokens checked per step
+- **Multi-token prediction** - the model's own draft head guesses the next few tokens, and one step checks them all
 - **Thinking that ends** - a request can cap its reasoning with its own budget, and a nudge steps in when the
   model's thinking goes in circles ([thinking](docs/server.md#thinking))
 - **Prompt cache in RAM and on disk** - long agent conversations resume instead of being re-read every turn, and
@@ -94,8 +111,8 @@ reference derived from the model's spec.
 - **Conversations at once** - two by default, more for shallower contexts; their decode steps share one forward,
   and a slot's memory grows with its conversation
   ([memory](docs/memory.md#slots-conversations-at-once))
-- **512k context** with YaRN, an 8-bit KV cache (about half the memory of 16-bit), and attention that stays fast at
-  depth
+- **Long context** - Qwen4 uses its native positions up to 1M tokens, with an 8-bit KV cache (about half the memory of
+  16-bit) and attention that stays fast at depth
 
 ## Quick start
 
@@ -103,7 +120,7 @@ reference derived from the model's spec.
 distribution with podman or docker: [Run strixite in a container](docs/container.md). The steps below build it from
 source.
 
-You need an AMD Strix Halo machine with 128 GB of memory running Linux, and a fast NVMe drive with ~120 GB free for
+You need an AMD Strix Halo machine with 128 GB of memory running Linux, and a fast NVMe drive with ~50 GB free for
 the weights, plus room for the prompt cache (capped at 128 GiB, and it never leaves less than 32 GiB free).
 
 > [!NOTE]
@@ -141,19 +158,19 @@ If TheRock is somewhere else, say where on the first line: `cmake --preset strix
 `-DSTRIX_GCC_INSTALL_DIR=/usr/lib/gcc/x86_64-pc-linux-gnu/15` (the directory `g++-15 -print-libgcc-file-name` prints a
 file in). The build directory remembers its first configure: after changing either, `rm -rf build/strix` first.
 
-**4. Download the weights** (~115 GiB) and check them - or, if you already have the original Qwen3.8-Flash-Next
-checkpoint, [make them yourself in ~15 minutes](docs/tools.md#already-have-the-original-model-make-the-weights-yourself):
+**4. Download the weights** (~47 GiB) and check them - or, if you already have the original Qwen4-35B-A3B
+checkpoint, [make them yourself](docs/tools.md#already-have-the-original-model-make-the-weights-yourself):
 
 ```sh
-hf download wemoh/Qwen3.8-Flash-Next-strixw --local-dir ~/models/strix-infer
-(cd ~/models/strix-infer && sha256sum -c sha256.txt)
+hf download wemoh/Qwen4-35B-A3B-strixw --local-dir ~/models/strix-infer
+(cd ~/models/strix-infer && sha256sum -c sha256-qwen4.txt)
 ```
 
 The server looks for the weights, tokenizer and n-gram table in `~/models/strix-infer`. Downloaded somewhere else?
 Set `STRIX_MODELS_DIR` to that directory (e.g. `export STRIX_MODELS_DIR=/data/models/strixw`), and every default path
 follows it - including the prompt cache's directory.
 
-**5. Run the server.** It loads in ~30 s and serves an OpenAI-compatible API on port 5300:
+**5. Run the server.** It loads in @@LOAD and serves an OpenAI-compatible API on port 5300:
 
 ```sh
 build/strix/strix_server --config deploy/strix-server.conf
@@ -171,7 +188,7 @@ curl -s localhost:5300/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"messages":[{"role":"user","content":"Hello!"}]}'
 ```
 
-Point any OpenAI-compatible client at `http://<your-machine>:5300/v1`, model `qwen3.8-flash-next`.
+Point any OpenAI-compatible client at `http://<your-machine>:5300/v1`, model `qwen4-35b-a3b`.
 
 > [!IMPORTANT]
 > The server has no authentication and listens on all interfaces (`host = 0.0.0.0` in `deploy/strix-server.conf`).
@@ -203,11 +220,12 @@ stability, quality, performance. Feature requests are welcome as issues.
 
 ## Contributing
 
-Pull requests and issues are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for how they land.
+Issues are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for what helps most.
 
 ## License
 
-[AGPL-3.0](LICENSE). The model weights are separate and under the Qwen Community License 1.0.
+[AGPL-3.0](LICENSE). The model weights are separate: Qwen4-35B-A3B's are under Apache 2.0, and
+Qwen3.8-Flash-Next's under the Qwen Community License 1.0.
 
 ## Support
 
