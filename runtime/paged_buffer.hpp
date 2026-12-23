@@ -121,7 +121,7 @@ struct PageHandle {
     hipMemGenericAllocationHandle_t handle = nullptr;
 };
 
-// ParkedKv (the record of what one park kept) is in runtime/qwen4exp.hpp: it is the runtime's business, and
+// ParkedKv (the record of what one park kept) is in models/qwen4/qwen4exp.hpp: it is the runtime's business, and
 // the host-only view of a parked conversation is runtime/paged_state.hpp's PagedState.
 
 // Maps kept handles into a range of one reservation, base + page * page_bytes for each, with device read-write

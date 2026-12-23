@@ -5,7 +5,7 @@
 // MLP, pre-norm residual), final norm, tied LM head.
 //
 // Qwen35Model holds the weights on the device: the checkpoint's BF16 linear
-// weights as stored, with the load-time merges (formats/merge_plan: GDN
+// weights as stored, with the load-time merges (models/qwen4/merge_plan: GDN
 // in_proj qkv|z|b|a, attention q|k|v, MLP gate|up); norm weights, conv
 // weights, A_log and dt_bias as FP32. BF16 linears use the simple
 // linear_bf16w kernel - the correctness baseline; the tuned 4-bit path swaps

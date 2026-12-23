@@ -2,7 +2,7 @@
 
 // Gated DeltaNet (linear-attention) mixer pieces.
 //
-// gdn_front: steps 2-4 - from the merged in_proj output (formats/merge_plan:
+// gdn_front: steps 2-4 - from the merged in_proj output (models/qwen4/merge_plan:
 // each row is [qkv (C) | z (Hv*Dv) | b (Hv) | a (Hv)], C = 2*Hk*Dk + Hv*Dv)
 // to the delta rule's inputs:
 //   qkv_out [T, C] = silu(causal depthwise conv, width 4, over time), laid

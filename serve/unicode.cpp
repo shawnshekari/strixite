@@ -193,12 +193,21 @@ std::vector<uint32_t> nfc(const std::vector<uint32_t> &cps) {
     return out;
 }
 
-std::string python_strip(std::string_view s) {
-    const std::vector<uint32_t> cps = decode_utf8(s, "python_strip");
+namespace {
+
+// Python's str.strip / lstrip / rstrip: drops python_isspace code points from the chosen ends.
+std::string python_strip_ends(std::string_view s, bool left, bool right, const char *what) {
+    const std::vector<uint32_t> cps = decode_utf8(s, what);
     size_t b = 0, e = cps.size();
-    while (b < e && python_isspace(cps[b])) ++b;
-    while (e > b && python_isspace(cps[e - 1])) --e;
+    while (left && b < e && python_isspace(cps[b])) ++b;
+    while (right && e > b && python_isspace(cps[e - 1])) --e;
     return encode_utf8(cps, b, e);
 }
+
+}  // namespace
+
+std::string python_strip(std::string_view s) { return python_strip_ends(s, true, true, "python_strip"); }
+std::string python_lstrip(std::string_view s) { return python_strip_ends(s, true, false, "python_lstrip"); }
+std::string python_rstrip(std::string_view s) { return python_strip_ends(s, false, true, "python_rstrip"); }
 
 }  // namespace strix::unicode

@@ -4,8 +4,10 @@
 // flags, the config file and the usage text, so the three can't drift apart.
 //
 // Config file: one `key = value` a line; `#` starts a comment anywhere on a line; blank lines are ignored. Keys are
-// the flag names without `--`, values are in the flags' own syntax. Paths in the file must be absolute (a relative
-// one would depend on the working directory of whoever starts the server).
+// the flag names without `--`, values are in the flags' own syntax. A Path or PathOrOff value in the file may start
+// with the literal `$STRIX_MODELS_DIR/`, which is replaced by the models directory the ServerSettings was built with
+// (the empty one refuses such a value); every other path in the file must be absolute (a relative one would depend
+// on the working directory of whoever starts the server).
 //
 // Precedence: built-in default < file (--config PATH; no file is read unless it's named) < command-line flag.
 // Strict: an unknown key, a duplicate (in the file or among the flags), a line without `=`, an empty value, a value
@@ -42,7 +44,9 @@ struct ConfigSetting {
 
 class ServerSettings {
 public:
-    explicit ServerSettings(std::vector<ConfigOption> options);
+    // models_dir: what a file's `$STRIX_MODELS_DIR/` path prefix stands for ("" = no expansion possible; a file
+    // value carrying the prefix is then refused).
+    explicit ServerSettings(std::vector<ConfigOption> options, std::string models_dir = "");
 
     // args: argv[1..]. `--config PATH` names the file, `--print-config` and `--help` are switches; every other
     // argument is a `--name value` pair from the table. Reads the file (if named), then applies the precedence.
@@ -72,6 +76,7 @@ private:
 
     std::vector<ConfigOption> options_;
     std::vector<ConfigSetting> settings_;
+    std::string models_dir_;
     std::string config_path_;
     bool print_config_ = false;
     bool help_ = false;

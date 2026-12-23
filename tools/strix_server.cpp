@@ -1,5 +1,5 @@
-// strix-server: Qwen3.8-Flash-Next behind the OpenAI Chat Completions API. Loads the converted weights (the shipping
-// layout U - gdn_in - g128 unless --weights), the n-gram table and the tokenizer, then serves on --host:--port (default
+// strix-server: Qwen4-35B-A3B behind the OpenAI Chat Completions API. Loads the converted weights (the Q8-everywhere
+// layout unless --weights), the n-gram table and the tokenizer, then serves on --host:--port (default
 // 0.0.0.0:5300) until SIGINT / SIGTERM.
 //
 // Settings (serve/server_config.hpp): `--config PATH` reads a key = value file
@@ -9,14 +9,16 @@
 
 #include "common/check.hpp"
 #include "runtime/device_buffer.hpp"
-#include "runtime/qwen4exp.hpp"
+#include "models/qwen4/qwen4exp.hpp"
+#include "serve/chat_template.hpp"
 #include "serve/engine.hpp"
 #include "serve/http_server.hpp"
 #include "serve/json.hpp"
 #include "serve/log.hpp"
 #include "serve/memory_plan.hpp"
+#include "serve/model_files.hpp"
 #include "serve/prompt_cache.hpp"
-#include "serve/qwen4exp_backend.hpp"
+#include "models/qwen4/qwen4exp_backend.hpp"
 #include "serve/server_config.hpp"
 #include "serve/tokenizer.hpp"
 #include "serve/vision_request.hpp"
@@ -76,7 +78,8 @@ constexpr int kExitGpuFatal = 3;
 constexpr int kExitLowMemory = 4;
 
 int run(int argc, char **argv) {
-    ServerSettings settings(strix_server_options(models_dir()));
+    const std::string md = models_dir();  // also expands a file's "$STRIX_MODELS_DIR/" path prefix
+    ServerSettings settings(strix_server_options(md), md);
     settings.load(std::vector<std::string>(argv + 1, argv + argc));
     if (settings.help()) {
         std::fputs(settings.usage("strix_server").c_str(), stdout);
@@ -93,8 +96,17 @@ int run(int argc, char **argv) {
         const ConfigSetting &s = settings.setting(o.name);
         slog(LogLevel::Info, "startup: config %s = %s (%s)", o.name.c_str(), s.value.c_str(), s.source.c_str());
     }
+    check_model_files(settings);
     const std::string weights = settings.text("weights"), ngram = settings.text("ngram");
     const std::string tokenizer = settings.text("tokenizer"), gen_config = settings.text("generation-config");
+    // The checkpoint's folder: generation_config.json's, where config.json and preprocessor_config.json ship too (the
+    // tokenizer may be elsewhere: Qwen4-35B-A3B's is in tokenizer-compat/).
+    const std::string checkpoint_dir = [&] {
+        const size_t slash = gen_config.rfind('/');
+        STRIX_CHECK(slash != std::string::npos && slash > 0, "strix_server: generation-config '", gen_config,
+                    "' is not a plain path - can't find the checkpoint's config files next to it");
+        return gen_config.substr(0, slash);
+    }();
     ServerConfig cfg;
     cfg.host = settings.text("host");
     cfg.port = (int)settings.integer("port");
@@ -121,6 +133,7 @@ int run(int argc, char **argv) {
     const int64_t mtp_draft = settings.integer("mtp-draft"), mtp_vocab = settings.integer("mtp-vocab");
     const float mtp_margin = (float)settings.number("mtp-margin");
     const int64_t ngram_cache_rows = settings.integer("ngram-cache-rows");
+    const bool ngram_resident = settings.on("ngram-resident");  // the whole n-gram table in RAM instead of SSD reads
     const std::string capture_dir = settings.text("capture-dir");  // empty: no capture
     const bool think_nudge = settings.on("think-nudge");
     const bool think_end_guard = settings.on("think-end-guard");
@@ -154,24 +167,50 @@ int run(int argc, char **argv) {
     }();
     // Before the ~30 s weight load: a missing tower file is a setup mistake, named with both ways out.
     if (vision) {
-        const size_t ts = tokenizer.rfind('/');
-        const std::string pp = ts == std::string::npos ? std::string("preprocessor_config.json")
-                                                       : tokenizer.substr(0, ts) + "/preprocessor_config.json";
-        for (const std::string &need : {vision_weights, pp})
+        for (const std::string &need :
+             {vision_weights, checkpoint_dir + "/preprocessor_config.json", checkpoint_dir + "/config.json"})
             STRIX_CHECK(std::filesystem::is_regular_file(need), "strix_server: vision = on but ", need,
                         " is missing - download it from the weights repo (re-running the download fetches only the new "
                         "files), or set vision = off");
     }
-    Qwen4ExpModel model(weights, ngram, kernels::Act::BF16, /*allow_truncated=*/false, ngram_cache_rows, yarn_factor,
-                        placement, vision_weights);
+    // ngram-resident = on: the whole n-gram table becomes one immutable RAM arena at model load. Check it can be
+    // afforded before the ~30 s weight load (the plan after the load checks the rest of the rule); a miss names both
+    // numbers and the way out. The plan then sees the arena in MemAvailable like any allocation made before it runs.
+    if (ngram_resident) {
+        STRIX_CHECK(std::filesystem::is_regular_file(ngram), "strix_server: ngram-resident = on but the n-gram source '",
+                    ngram, "' is not a table file - only a table file can be resident");
+        const uint64_t file_bytes = std::filesystem::file_size(ngram);
+        STRIX_CHECK(file_bytes > kNgramTableDataOffset, "strix_server: n-gram table '", ngram, "' is ", file_bytes,
+                    " bytes - too small to hold a header and any row");
+        const uint64_t arena_bytes = file_bytes - kNgramTableDataOffset;  // NgramTableFile validates the size against rows
+        const uint64_t avail = proc_mem_available();
+        STRIX_CHECK(avail >= arena_bytes + kLowMemoryFloor,
+                    "strix_server: ngram-resident = on wants the whole n-gram table in RAM (",
+                    (double)arena_bytes / (1ull << 30), " GiB); MemAvailable is ", (double)avail / (1ull << 30),
+                    " GiB - free memory, or set ngram-resident = off (rows read from the table on demand)");
+        const std::string ignored = ngram_cache_rows != 0
+                                        ? ("; ngram-cache-rows = " + std::to_string(ngram_cache_rows) + " ignored")
+                                        : std::string();
+        slog(LogLevel::Info, "startup: n-gram table resident in RAM: %.1f GiB arena (the whole table, no LRU cache%s)",
+             (double)arena_bytes / (1ull << 30), ignored.c_str());
+    }
+    Qwen4ExpModel model(weights, ngram, kernels::Act::BF16, /*allow_truncated=*/false,
+                        ngram_resident ? 0 : ngram_cache_rows, ngram_resident, yarn_factor, placement, vision_weights,
+                        checkpoint_dir + "/config.json");
     if (placement != WeightPlacement::Device)
         slog(LogLevel::Info, "startup: placement %s (test machines only)", weight_placement_name(placement));
     if (yarn_factor > 1.0f)
         slog(LogLevel::Info, "startup: YaRN factor %g: %lld positions (%lld trained), cos/sin factor %.4f",
              (double)yarn_factor, (long long)model.dims().max_positions(), (long long)model.dims().trained_positions,
              (double)model.rope_scale());
+    if (model.weights().file().meta().count("text_config") == 0)
+        slog(LogLevel::Info, "startup: the weights file records no sizes (an older conversion): read from %s/config.json",
+             checkpoint_dir.c_str());
     slog(LogLevel::Info, "startup: %.1f GiB of weights loaded in %.1f s",
                  (double)model.weights().data_bytes() / (1ull << 30), model.weights().load_seconds());
+    cfg.protocol = chat_protocol_for_model_type(model.dims().model_type);
+    slog(LogLevel::Info, "startup: model_type %s (the qwen4 family serves %s): chat protocol %s",
+         model.dims().model_type.c_str(), known_qwen4_model_types_text().c_str(), chat_protocol_name(cfg.protocol));
     // MTP drafts score a Q4 copy of the draft vocabulary's LM head rows (Qwen4ExpModel::make_draft_head_q4; strixite
     // PR #2): half the bytes per draft call, the verify still decides every token.
     if (use_mtp && model.has_mtp()) {
@@ -184,19 +223,15 @@ int run(int argc, char **argv) {
     std::unique_ptr<vision::ServedVision> served_vision;
     if (vision) {
         STRIX_CHECK(model.has_vision(), "strix_server: vision = on but the model loaded without a tower");
-        const size_t slash = tokenizer.rfind('/');
-        STRIX_CHECK(slash != std::string::npos && slash > 0, "strix_server: --tokenizer '", tokenizer,
-                    "' is not a plain path - can't find the checkpoint's config files");
         served_vision = std::make_unique<vision::ServedVision>(vision::load_vision_config(
-            tokenizer.substr(0, slash) + "/preprocessor_config.json", tokenizer.substr(0, slash) + "/config.json",
-            kernels::kMaxVisionSeq));
+            checkpoint_dir + "/preprocessor_config.json", checkpoint_dir + "/config.json", kernels::kMaxVisionSeq));
         // The runtime scatters the tower's merged rows at kVisionImageTokenId positions of the id stream; the
         // request path expands the checkpoint's own image_token_id. Two sources of truth - they must agree,
         // or every image forward fails later with a row-count message. Fail at startup naming both.
         STRIX_CHECK(served_vision->image_token_id == kVisionImageTokenId,
                     "strix_server: config.json image_token_id = ", (int)served_vision->image_token_id,
                     ", but the runtime scatters merged image rows at id ", (int)kVisionImageTokenId,
-                    " (runtime/qwen4exp.hpp kVisionImageTokenId) - this checkpoint's image token is not served");
+                    " (models/qwen4/qwen4exp.hpp kVisionImageTokenId) - this checkpoint's image token is not served");
         served_vision->vision_weights = vision_weights;
         cfg.vision = served_vision.get();
         cfg.vision_preprocess_limit = settings.integer("vision-preprocess-limit");
@@ -211,8 +246,8 @@ int run(int argc, char **argv) {
     const int64_t kv_generations = settings.integer("kv-generations");  // 0: auto (Qwen4ExpSession)
     STRIX_CHECK(kv_generations != 1, "strix_server: kv-generations 1 (the pages reused, unsafe on this GPU), "
                 "expected 0 (auto) or 2..4096");
-    Qwen4ExpBackend backend(model, capacity, chunk, use_mtp, mtp_vocab, precision, kv_format, total_slots,
-                            kv_generations);
+    Qwen4ExpBackend backend = create_qwen4_backend(model, capacity, chunk, use_mtp, mtp_vocab, precision,
+                                                   kv_format, total_slots, kv_generations);
     if (total_slots > 1)
         slog(LogLevel::Info, "startup: %lld slots: %lld conversations at once, each at the full capacity %s",
              (long long)total_slots, (long long)total_slots, fmt_n(capacity).c_str());
@@ -261,6 +296,7 @@ int run(int argc, char **argv) {
         mi.row_cache_rows = table ? table->cache_rows() : 0;
         mi.row_cache_row_bytes = table ? table->cache_bytes_per_row() : 0;
         mi.row_cache_min_rows = std::min<int64_t>(mi.row_cache_rows, NgramTableRows::kDefaultCacheRows);
+        mi.ngram_arena_bytes = (table && table->resident()) ? table->arena_bytes() : 0;
         mi.slots = total_slots;
         mi.slot_bytes = backend.state_bytes_at(capacity);
         mi.kv_unmapped = backend.kv_full_bytes();
@@ -336,12 +372,15 @@ int run(int argc, char **argv) {
     eng_opts.think_nudge_wording = nudge_wording;
     eng_opts.think_end_guard = think_end_guard;
     eng_opts.literal_tags = literal_tags;
+    eng_opts.protocol = cfg.protocol;
     eng_opts.think_close_on_call = think_close_on_call;
     eng_opts.shared_chunk = chunk_shared;
     eng_opts.degraded = degraded;
     eng_opts.kv_renew_margin = settings.integer("kv-renew-margin");
     slog(LogLevel::Info, "startup: think-block / tool-call guard %s, literal tags %s, think close before a call %s",
-         think_end_guard ? "on" : "off", literal_tags ? "on" : "off", think_close_on_call ? "on" : "off");
+         think_end_guard ? "on" : "off",
+         cfg.protocol == ChatProtocol::FlashNext ? (literal_tags ? "on" : "off") : "not used (qwen4 tags need no newline)",
+         think_close_on_call ? "on" : "off");
     if (think_nudge)
         slog(LogLevel::Info, "startup: thinking nudge on: %.0f%% self-copy over %lld tokens past %lld, wording %s",
              100.0 * nudge_policy.rate, (long long)nudge_policy.window, (long long)nudge_policy.min_tokens,

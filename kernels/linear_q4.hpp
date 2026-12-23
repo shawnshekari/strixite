@@ -14,6 +14,7 @@
 #include "kernels/norm.hpp"  // Act
 #include "runtime/q4_device.hpp"
 #include "runtime/q5_device.hpp"
+#include "runtime/q8_device.hpp"
 
 #include "common/hip_runtime.hpp"
 
@@ -56,6 +57,14 @@ void linear_q4_experts_gather_swiglu(const void *x, const Q4DeviceView &w, int64
                                      int64_t A, void *h, Act act, uint32_t *err, hipStream_t stream);
 void linear_q5_experts_gather_swiglu(const void *x, const Q5DeviceView &w, int64_t E, const int32_t *ids, int64_t M,
                                      int64_t A, void *h, Act act, uint32_t *err, hipStream_t stream);
+// The same with Q8 experts (formats/q8.hpp rows: one byte a code, K % 128 == 0) - one kernel template with the Q4 ones.
+void linear_q8_experts_gather(const void *x, const Q8DeviceView &w, int64_t E, const int32_t *ids, int64_t M,
+                              int64_t A, void *y, Act act, uint32_t *err, hipStream_t stream);
+void linear_q8_experts_gather_swiglu(const void *x, const Q8DeviceView &w, int64_t E, const int32_t *ids, int64_t M,
+                                     int64_t A, void *h, Act act, uint32_t *err, hipStream_t stream);
+void linear_q8_experts_combine(const void *h, const Q8DeviceView &w, int64_t E, const int32_t *ids,
+                               const float *coef, int64_t M, int64_t A, void *y, Act act, uint32_t *err,
+                               hipStream_t stream);
 void check_expert_error(const uint32_t *err, const char *what);
 // The same check on the 3 words already on the host (read back with the forward's one sync).
 void report_expert_error(const uint32_t e[3], const char *what);

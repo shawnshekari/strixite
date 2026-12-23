@@ -1,6 +1,6 @@
-#include "runtime/qwen4exp.hpp"
+#include "models/qwen4/qwen4exp.hpp"
 
-#include "runtime/ngram_table.hpp"
+#include "models/qwen4/ngram_table.hpp"
 
 #include "formats/q4_from_q8.hpp"
 
@@ -51,6 +51,14 @@ Qwen4ExpModel::Hc load_hc(const StrixwDevice &w, const std::string &p, const Qwe
             w.f32(p + "hc_norm.weight", {n4})};
 }
 
+// The expert stacks' format, checked at load rather than at the first forward: the expert kernels take Q4, Q5 or Q8.
+void require_expert_format(const QWeightView &w, const std::string &name) {
+    STRIX_CHECK(w.bits == 4 || w.bits == 5 || w.bits == 8, "Qwen4ExpModel: '", name, "' has ", w.bits,
+                " bits; the expert kernels take Q4, Q5 or Q8");
+    STRIX_CHECK(w.bits == 4 || w.K() % 128 == 0, "Qwen4ExpModel: '", name, "' is Q", w.bits, " with K = ", w.K(),
+                "; the Q5 / Q8 expert kernels need K % 128 == 0");
+}
+
 // The WMMA attention over the 8-bit cache scores in F16 (kernels/kv8_math.hpp f16x2): every q and K value must fit
 // F16's range. After the zero-centred RMSNorm a head's values have sum((y_i / (1 + w_i))^2) <= D, so a RoPE pair has
 // |y'| <= sqrt(D) max|1 + w| cos_sin_scale - a bound from the weights alone, checked once here (kF16AttnBound
@@ -73,15 +81,16 @@ void check_f16_attn_bound(const float *w_dev, int64_t D, float cos_sin_scale, co
 }  // namespace
 
 Qwen4ExpModel::Qwen4ExpModel(const std::string &weights, const std::string &ngram, Act act,
-                             bool allow_truncated, int64_t ngram_cache_rows, float yarn_factor,
-                             WeightPlacement placement, const std::string &vision)
+                             bool allow_truncated, int64_t ngram_cache_rows, bool ngram_resident, float yarn_factor,
+                             WeightPlacement placement, const std::string &vision,
+                             const std::string &config_path)
     : act_(act) {
     STRIX_CHECK(act == Act::F32 || act == Act::BF16, "Qwen4ExpModel: unsupported activation dtype ", (int)act);
     STRIX_CHECK(std::isfinite(yarn_factor) && yarn_factor >= 1.0f && yarn_factor <= 8.0f, "Qwen4ExpModel: yarn_factor = ",
                 yarn_factor, ", expected 1 (RoPE as trained) .. 8");
     w_ = std::make_unique<StrixwDevice>(weights, 8, placement);
     const StrixwFile &f = w_->file();
-    dims_ = qwen4exp_dims_from_file(f);  // the layer count and kind pattern, read off the index
+    dims_ = qwen4exp_dims_from_file(f, config_path);  // the sizes from text_config, checked against the index
     Qwen4ExpDims &D = dims_;
     std::string prefix;  // "0,1,..,k-1": what a truncated conversion's layers metadata reads
     for (int64_t i = 0; i < D.layers; ++i) prefix += (i ? "," : "") + std::to_string(i);
@@ -146,6 +155,8 @@ Qwen4ExpModel::Qwen4ExpModel(const std::string &weights, const std::string &ngra
         }
         l.gate_up = w_->qw(L + "mlp.experts_gate_up", {Estack * 2 * D.inter, D.d});
         l.down = w_->qw(L + "mlp.experts_down", {Estack * D.d, D.inter});
+        require_expert_format(l.gate_up, L + "mlp.experts_gate_up");
+        require_expert_format(l.down, L + "mlp.experts_down");
         l.router = w_->bf16(L + "mlp.router", {D.experts + 1, D.d});  // + the shared expert's gate, either way
         const bool sep = f.find(L + "mlp.shared_expert.gate_up") != nullptr;
         STRIX_CHECK(sep == shared_separate_, "Qwen4ExpModel: layer ", i, "'s shared expert is ",
@@ -154,9 +165,10 @@ Qwen4ExpModel::Qwen4ExpModel(const std::string &weights, const std::string &ngra
             l.shared_gate_up = w_->qw(L + "mlp.shared_expert.gate_up", {2 * D.inter, D.d});
             l.shared_down = w_->qw(L + "mlp.shared_expert.down_proj.weight", {D.d, D.inter});
         }
-        if (f.find(L + "ple.kv_proj")) {
-            STRIX_CHECK(D.ple_layer < 0, "Qwen4ExpModel: PLE at layers ", D.ple_layer, " and ", i, "; expected one");
-            D.ple_layer = i;
+        const bool has_ple = f.find(L + "ple.kv_proj") != nullptr;
+        STRIX_CHECK(has_ple == (i == D.ple_layer), "Qwen4ExpModel: layer ", i, (has_ple ? " has" : " has no"),
+                    " PLE block, but text_config.ple_layer_ids puts it at layer ", D.ple_layer);
+        if (has_ple) {
             const std::string P = L + "ple.";
             l.ple_kv = w_->qw(P + "kv_proj", {D.ple_ld, D.ple_e});
             l.ple_conv = w_->f32(P + "conv1d.weight", {n4, 1, D.ple_taps});
@@ -164,7 +176,8 @@ Qwen4ExpModel::Qwen4ExpModel(const std::string &weights, const std::string &ngra
             l.ple_norm_query = w_->f32(P + "norm_query.weight", {n4});
             l.ple_norm_conv = w_->f32(P + "norm_conv.weight", {n4});
             if (std::filesystem::is_regular_file(ngram)) {
-                auto table = std::make_unique<NgramTableRows>(ngram, ngram_cache_rows);
+                auto table = std::make_unique<NgramTableRows>(ngram, ngram_resident ? 0 : ngram_cache_rows,
+                                                              ngram_resident);
                 const std::string &want = f.meta("source_fingerprint"), &got = table->file().info().source_fingerprint;
                 STRIX_CHECK(got == want, "Qwen4ExpModel: n-gram table '", ngram, "' was converted from checkpoint ", got,
                             ", the weights '", weights, "' from ", want, " - convert both from the same checkpoint");
@@ -175,10 +188,12 @@ Qwen4ExpModel::Qwen4ExpModel(const std::string &weights, const std::string &ngra
                 STRIX_CHECK(ngram_cache_rows == NgramTableRows::kDefaultCacheRows, "Qwen4ExpModel: ngram_cache_rows = ",
                             ngram_cache_rows, " with the checkpoint directory '", ngram,
                             "' as the n-gram source - only a table file has a row cache");
+                STRIX_CHECK(!ngram_resident, "Qwen4ExpModel: ngram-resident with the checkpoint directory '", ngram,
+                            "' as the n-gram source - only a table file can be resident");
                 ngram_ = std::make_unique<NgramRowsFromShards>(ngram, P + "ple_embedding.");
             }
-            STRIX_CHECK(ngram_->row_dim() * 16 == D.ple_e, "Qwen4ExpModel: 16 n-gram rows of ", ngram_->row_dim(),
-                        " don't make the PLE input width ", D.ple_e);
+            STRIX_CHECK(ngram_->row_dim() * D.ple_rows == D.ple_e, "Qwen4ExpModel: ", D.ple_rows, " n-gram rows of ",
+                        ngram_->row_dim(), " don't make the PLE input width ", D.ple_e);
         }
         layers_.push_back(l);
     }
@@ -202,6 +217,8 @@ Qwen4ExpModel::Qwen4ExpModel(const std::string &weights, const std::string &ngra
         l.idx_k_norm = w_->f32(A + "indexer.k_layernorm.weight", {D.idx_d});
         l.gate_up = w_->qw(M + "mlp.experts_gate_up", {Estack * 2 * D.inter, D.d});
         l.down = w_->qw(M + "mlp.experts_down", {Estack * D.d, D.inter});
+        require_expert_format(l.gate_up, M + "mlp.experts_gate_up");
+        require_expert_format(l.down, M + "mlp.experts_down");
         l.router = w_->bf16(M + "mlp.router", {D.experts + 1, D.d});
         if (shared_separate_) {
             l.shared_gate_up = w_->qw(M + "mlp.shared_expert.gate_up", {2 * D.inter, D.d});
@@ -459,17 +476,38 @@ int64_t qwen4exp_routed_experts(const StrixwTensor *gate_up, const Qwen4ExpDims 
     return routed;
 }
 
-Qwen4ExpDims qwen4exp_dims_from_file(const StrixwFile &f) {
-    Qwen4ExpDims D;
-    while (f.find(kLm + "layers." + std::to_string(D.layers) + ".attn_hyper_connection.mix_down")) ++D.layers;
-    STRIX_CHECK(D.layers >= 1, "qwen4exp_dims_from_file: no decoder layers in '", f.path(), "'");
-    for (int64_t i = 0; i < D.layers; ++i) {
+Qwen4ExpDims qwen4exp_dims_from_file(const StrixwFile &f, const std::string &config_path) {
+    const bool recorded = f.meta().count("text_config") == 1;
+    STRIX_CHECK(recorded || !config_path.empty(), "qwen4exp_dims_from_file: '", f.path(), "' has no text_config "
+                "metadata (an older conversion) and no config.json was given; pass the checkpoint's config.json, or "
+                "reconvert the weights with tools/convert_qwen4exp");
+    Qwen4ExpDims D = recorded ? qwen4exp_dims_from_config(f.meta("text_config"), "'" + f.path() + "' text_config")
+                              : qwen4exp_dims_from_config(read_text_config(config_path), "'" + config_path + "' text_config");
+    // What the kernels implement as fixed sizes.
+    STRIX_CHECK(D.gdn_head_dim == kernels::kGdnHeadDim && D.gdn_conv_taps == kernels::kGdnConvWidth,
+                "qwen4exp_dims_from_file: '", f.path(), "': GDN head dim ", D.gdn_head_dim, " and conv width ",
+                D.gdn_conv_taps, "; the GDN kernels implement ", kernels::kGdnHeadDim, " and ", kernels::kGdnConvWidth);
+    STRIX_CHECK(D.qsa_block == kernels::kQsaBlock, "qwen4exp_dims_from_file: '", f.path(), "': QSA block of ",
+                D.qsa_block, " keys; the QSA kernels implement ", kernels::kQsaBlock);
+    // The file holds the config's first `present` decoder layers (all of them unless converted with --layers), each
+    // of the config's kind.
+    const int64_t config_layers = D.layers;
+    int64_t present = 0;
+    while (f.find(kLm + "layers." + std::to_string(present) + ".attn_hyper_connection.mix_down")) ++present;
+    STRIX_CHECK(present >= 1 && present <= config_layers, "qwen4exp_dims_from_file: '", f.path(), "' holds ", present,
+                " decoder layers; its text_config has ", config_layers);
+    for (int64_t i = 0; i < present; ++i) {
         const std::string L = kLm + "layers." + std::to_string(i) + ".";
         const bool attn = f.find(L + "self_attn.qkv") != nullptr;
         STRIX_CHECK(attn != (f.find(L + "linear_attn.in_proj") != nullptr), "qwen4exp_dims_from_file: layer ", i,
                     " must have exactly one of self_attn.qkv / linear_attn.in_proj");
-        D.is_attention.push_back(attn);
+        STRIX_CHECK(attn == D.is_attention[(size_t)i], "qwen4exp_dims_from_file: '", f.path(), "' layer ", i, " is ",
+                    attn ? "full attention" : "GDN", " but text_config.layer_types says ",
+                    D.is_attention[(size_t)i] ? "full_attention" : "linear_attention");
     }
+    D.layers = present;
+    D.is_attention.resize((size_t)present);
+    if (D.ple_layer >= present) D.ple_layer = -1;  // a truncated file stops before the PLE block
     return D;
 }
 
@@ -1385,21 +1423,23 @@ std::array<int64_t, 3> continuation_value_of(const int64_t *last, const int64_t 
 }
 }  // namespace
 
-void Qwen4ExpSession::set_positions(std::vector<int64_t> pos3) {
+void Qwen4ExpSession::set_positions(std::vector<int64_t> pos3, int seq) {
     const char *fn = "Qwen4ExpSession::set_positions";
+    STRIX_CHECK(seq >= 0 && seq < n_slots(), fn, ": seq ", seq, ", expected 0..", n_slots() - 1);
+    Qwen4ExpSeqState &sq = *seqs_[(size_t)seq];
     STRIX_CHECK(pos3.size() % 3 == 0, fn, ": ", pos3.size(), " values, expected a whole number of (t,h,w) triples");
     if (pos3.empty()) {  // clear: the next forward is on the scalar path again (any text-only call may do this)
-        st().pending3.clear();
+        sq.pending3.clear();
         return;
     }
     const int64_t rows = (int64_t)pos3.size() / 3;
-    STRIX_CHECK(!st().verify_pending, fn, ": a forward_verify awaits keep_verify / drop_verify - the next forward's "
+    STRIX_CHECK(!sq.verify_pending, fn, ": a forward_verify awaits keep_verify / drop_verify - the next forward's "
                 "rows are undefined until then");
-    STRIX_CHECK(st().pending3.empty(), fn, ": positions for the next forward are already set (", st().pending3.size() / 3,
+    STRIX_CHECK(sq.pending3.empty(), fn, ": positions for the next forward are already set (", sq.pending3.size() / 3,
                 " rows) - forward them or clear with an empty vector");
     STRIX_CHECK(rows >= 1 && rows <= max_tokens_, fn, ": ", rows, " rows, expected 1..", max_tokens_,
                 " (one forward of at most max_tokens rows)");
-    STRIX_CHECK(st().pos + rows <= capacity_, fn, ": rows [", st().pos, ", ", st().pos + rows, ") exceed the capacity ",
+    STRIX_CHECK(sq.pos + rows <= capacity_, fn, ": rows [", sq.pos, ", ", sq.pos + rows, ") exceed the capacity ",
                 capacity_);
     const int64_t max_pos = m_.dims().max_positions();
     for (int64_t r = 0; r < rows; ++r)
@@ -1411,32 +1451,32 @@ void Qwen4ExpSession::set_positions(std::vector<int64_t> pos3) {
         }
     // The span must continue the history exactly (the vision position-walk design note). Rows at or past the
     // position are the pending span's - a set_positions while a previous span is still un-forwarded was
-    // refused above, and no other call advances st().pos with a span pending.
+    // refused above, and no other call advances sq.pos with a span pending.
     // The span must continue the history exactly (the vision position-walk design note). While the history is
     // empty (a text-only session that never set positions, or one resumed after the image) there is nothing
-    // to continue - the first interleaved span can start anywhere valid. Once non-empty it must reach st().pos
-    // (every forward extends it), and rows at or past st().pos are the pending span's.
-    if (!st().pos3_host.empty()) {
-        STRIX_CHECK(st().pos3Hend() == st().pos, fn, ": the triple history covers [", st().pos3_start, ", ", st().pos3Hend(),
-                    ") but the position is ", st().pos, " (internal: every forward extends the history to st().pos)");
-        const int64_t *last = st().pos3_host.data() + (size_t)((st().pos3Hend() - st().pos3_start - 1) * 3);
-        const Cont want = continuation_of(last, st().pos3_host.data(), (int64_t)st().pos3_host.size() / 3);
-        STRIX_CHECK(accepts(want, pos3.data()), fn, ": row ", st().pos, " is ", triple_str(pos3.data()), " but the "
-                    "history's row ", st().pos - 1, " ", triple_str(last),
+    // to continue - the first interleaved span can start anywhere valid. Once non-empty it must reach sq.pos
+    // (every forward extends it), and rows at or past sq.pos are the pending span's.
+    if (!sq.pos3_host.empty()) {
+        STRIX_CHECK(sq.pos3Hend() == sq.pos, fn, ": the triple history covers [", sq.pos3_start, ", ", sq.pos3Hend(),
+                    ") but the position is ", sq.pos, " (internal: every forward extends the history to sq.pos)");
+        const int64_t *last = sq.pos3_host.data() + (size_t)((sq.pos3Hend() - sq.pos3_start - 1) * 3);
+        const Cont want = continuation_of(last, sq.pos3_host.data(), (int64_t)sq.pos3_host.size() / 3);
+        STRIX_CHECK(accepts(want, pos3.data()), fn, ": row ", sq.pos, " is ", triple_str(pos3.data()), " but the "
+                    "history's row ", sq.pos - 1, " ", triple_str(last),
                     " continues at " + triple_str(want.exact.data()) +
                         (want.kind == ContKind::kEndOrImage ? " (or an image step at the block edge)"
                                                             : std::string()));
     } else {
         // First interleaved span of a text-only (or after-image resumed) session: its first row continues the
         // uniform prefix, so it sits at the scalar continuation of the current position.
-        const int64_t want[3] = {st().pos + st().rope_delta, st().pos + st().rope_delta, st().pos + st().rope_delta};
-        STRIX_CHECK(triple_eq(pos3.data(), want), fn, ": row ", st().pos, " is ", triple_str(pos3.data()), " but the "
+        const int64_t want[3] = {sq.pos + sq.rope_delta, sq.pos + sq.rope_delta, sq.pos + sq.rope_delta};
+        STRIX_CHECK(triple_eq(pos3.data(), want), fn, ": row ", sq.pos, " is ", triple_str(pos3.data()), " but the "
                     "uniform prefix continues at ", triple_str(want), " (the first interleaved row must sit at "
-                    "the walk's current position ", st().pos, " + delta)");
+                    "the walk's current position ", sq.pos, " + delta)");
     }
-    st().history_ever_interleaved = st().history_ever_interleaved || st().rope_delta != 0 || !st().pos3_host.empty();  // (delta is
+    sq.history_ever_interleaved = sq.history_ever_interleaved || sq.rope_delta != 0 || !sq.pos3_host.empty();  // (delta is
     // <= 0 by invariant - nonzero only after an image packed positions ahead of the sequence indices)
-    st().pending3 = std::move(pos3);
+    sq.pending3 = std::move(pos3);
 }
 
 // Point the rope triple array at the forward's block span [4*(seq/4), seq+n) and fill mk_block_ / mk_jobs_.
@@ -2720,10 +2760,6 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
         STRIX_CHECK((int64_t)image->pixel_values.size() == np * tower->dims().patch_in, ifn, ": ",
                     image->pixel_values.size(), " pixel values, expected ", np, " patches x ",
                     tower->dims().patch_in, " columns");
-        // set_positions addresses slot 0 only (the per-slot form comes with the engine's slots): an image
-        // forward on another slot would be checked against slot 0's triples.
-        STRIX_CHECK(batch[0].seq == 0, ifn, ": an image forward on seq ", batch[0].seq,
-                    ", expected seq 0 (set_positions / mRoPE are slot 0's only so far)");
         STRIX_CHECK(!runs[0].sq->pending3.empty(), ifn, ": an image forward carries its set_positions triples (the "
                     "image rows' (t,h,w) section positions) - set them first (Phase A's walk rule)");
         STRIX_CHECK((int64_t)runs[0].sq->pending3.size() / 3 == T, ifn, ": set_positions holds ",
@@ -3170,11 +3206,13 @@ std::vector<float> Qwen4ExpSession::forward_batch(std::vector<BatchRun> &batch, 
         // combine's reduce (kernels::MoeSharedAdd, bit-identical to moe_shared_add after it), so it runs first.
         const bool fold_shared = sep && fuse_inv && T >= kGroupedMinTokens;
         if (fold_shared) shared_expert();
-        const kernels::MoeSharedAdd shared_add{sh_y_.get(), router_logits_.get() + D.experts, D.experts + 1,
-                                               (uint32_t)D.experts, router_err_.get()};
+        // (Only used with a separate shared expert: sh_y_ is allocated only then.)
+        const kernels::MoeSharedAdd shared_add{sep ? sh_y_.get() : nullptr, router_logits_.get() + D.experts,
+                                               D.experts + 1, (uint32_t)D.experts, router_err_.get()};
         bool h_f16 = false;
         if (T >= kGroupedMinTokens) {
-            // Q4 and Q5 experts on the matrix units take F16 (kernels/moe_grouped.hpp MoeMath::WmmaF16).
+            // Q4, Q5 and Q8 experts on the matrix units take F16 (kernels/moe_grouped.hpp MoeMath::WmmaF16; Q8 has
+            // no narrow form - its WmmaF16 runs the wide kernels at every M).
             const kernels::MoeMath em = moe_math == kernels::MoeMath::WmmaBf16 ? kernels::MoeMath::WmmaF16 : moe_math;
             kernels::moe_group_routes(route_ids_.get(), T, A, Estack, group_ws_.get(), group_ws_bytes_,
                                       expert_err_.get(), stream_);

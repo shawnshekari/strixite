@@ -88,9 +88,11 @@ constexpr int64_t kExplicitAnswerRoom = 64;
 
 // Validates body (already parsed JSON) against the contract. defaults: generation_config's sampling
 // values. vision_enabled (the server's tower): image_url / image parts are parsed into r.images instead of
-// the (unchanged) 400; remote URLs and other media types are 400s either way.
+// the (unchanged) 400; remote URLs and other media types are 400s either way. protocol: the served model's chat
+// protocol - Flash-Next joins leading system messages into one and has the efforts xhigh, medium and low; Qwen4
+// keeps every system message and has xhigh, high, low and off.
 ChatRequest parse_chat_request(const json::Value &body, const SamplingParams &defaults,
-                               bool vision_enabled = false);
+                               bool vision_enabled = false, ChatProtocol protocol = ChatProtocol::FlashNext);
 
 // max_tokens against the room the prompt leaves: returns the tokens to allow and sets clamped when the request
 // asked for more (or for nothing, meaning "all the room"). Throws ApiError 400 when the prompt alone fills the

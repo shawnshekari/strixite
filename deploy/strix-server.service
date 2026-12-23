@@ -6,17 +6,20 @@
 # Logs: journalctl --user -u strix-server.service
 # Serves the build in the checkout: rebuild (cmake --build --preset strix --target strix_server), then restart.
 [Unit]
-Description=strix-infer server (Qwen3.8-Flash-Next, OpenAI-compatible, :5300)
+Description=strix-infer server (Qwen4-35B-A3B, OpenAI-compatible, :5300)
 After=network.target
 
 [Service]
 Type=simple
 WorkingDirectory=%h/src/strix-infer
-# Settings: deploy/strix-server.conf (each served value with its reason; precedence default < file < flag). Editing
-# it needs only a restart; editing this unit needs `systemctl --user daemon-reload` first.
+# Settings: STRIX_CONFIG names the file (deploy/strix-server.conf by default; each served value with its reason;
+# precedence default < file < flag). A Flash-Next drop-in sets STRIX_CONFIG and STRIX_WEIGHTS together, because the
+# unit always passes --weights and a flag wins over the file (e.g. strix-server.service.d/flash-next.conf). Editing
+# the file needs only a restart; editing this unit needs `systemctl --user daemon-reload` first.
+Environment=STRIX_CONFIG=%h/src/strix-infer/deploy/strix-server.conf
 # The served weights stay a flag: STRIX_WEIGHTS, the shipping layout unless a drop-in overrides it (e.g.
 # strix-server.service.d/weights.conf to compare layouts).
-Environment=STRIX_WEIGHTS=%h/models/strix-infer/converted/Qwen3.8-Flash-Next.U-gdn_in-g128/weights.strixw
+Environment=STRIX_WEIGHTS=%h/models/strix-infer/converted/Qwen4-35B-A3B.q8/weights.strixw
 # STRIX_EXTRA_ARGS: temporary extra flags (e.g. "--think-nudge off"), set through a drop-in
 # (strix-server.service.d/extra.conf) and removed afterwards; empty in service. Unbraced $VAR: split into words, no
 # argument at all when empty.
@@ -25,9 +28,9 @@ Environment=STRIX_EXTRA_ARGS=
 Environment=STRIX_LOCAL_ARGS=
 # A GPU memory fault (an aperture violation) aborts the process from the HIP runtime's queue callback (exit 134, then
 # Restart= below) and by default dumps the GPU's memory into the working directory - this checkout, 156 MB for a
-# one-buffer process, far more for the server's ~95 GiB. Off.
+# one-buffer process, far more for the server's tens of GiB. Off.
 Environment=HSA_DISABLE_COREDUMP_ON_EXCEPTION=1
-ExecStart=%h/src/strix-infer/build/strix/strix_server --config %h/src/strix-infer/deploy/strix-server.conf --weights ${STRIX_WEIGHTS} $STRIX_LOCAL_ARGS $STRIX_EXTRA_ARGS
+ExecStart=%h/src/strix-infer/build/strix/strix_server --config ${STRIX_CONFIG} --weights ${STRIX_WEIGHTS} $STRIX_LOCAL_ARGS $STRIX_EXTRA_ARGS
 # SIGTERM stops the HTTP server, then the prompt cache writes its RAM-only entries to disk (up to 40 s); the model's
 # ~30 s load is on start, not stop.
 TimeoutStopSec=90

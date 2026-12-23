@@ -1,4 +1,4 @@
-#include "runtime/ngram_table.hpp"
+#include "models/qwen4/ngram_table.hpp"
 
 #include "common/check.hpp"
 
@@ -127,13 +127,33 @@ void parallel_rows(size_t n, size_t max_threads, const std::function<void(size_t
     ReadPool::get().run(n, std::min(max_threads, n) - 1, fetch);
 }
 
-NgramTableRows::NgramTableRows(const std::string &path, int64_t cache_rows) : file_(path), cap_(cache_rows) {
-    STRIX_CHECK(cache_rows >= 0 && cache_rows <= (1ll << 26), "NgramTableRows: cache_rows = ", cache_rows,
-                ", expected 0..2^26");
+NgramTableRows::NgramTableRows(const std::string &path, int64_t cache_rows, bool resident)
+    : file_(path), cap_(resident ? 0 : cache_rows), resident_(resident) {
     check_ple_hash_params(file_.info().params);
-    slot_row_.resize((size_t)cap_), prev_.resize((size_t)cap_), next_.resize((size_t)cap_);
-    data_.resize((size_t)(cap_ * file_.info().row_dim));
-    where_.reserve((size_t)cap_);
+    if (resident_) {
+        // The whole table is the data: an LRU cache alongside it would be a silent lie, so a cache size is refused.
+        STRIX_CHECK(cache_rows == 0, "NgramTableRows: resident table with ngram-cache-rows = ", cache_rows,
+                    " - the resident table has no LRU cache; pass 0");
+        const uint64_t rb = file_.info().row_bytes(), n = (uint64_t)file_.info().rows;
+        arena_.resize((size_t)(n * rb));
+        // One sequential read of the whole file - the reader pool is for scattered rows, not this. The header's
+        // size was validated against rows x row_bytes by NgramTableFile, so the arena is exactly the file's data.
+        uint8_t *p = arena_.data();
+        uint64_t left = n * rb, at = kNgramTableDataOffset;
+        while (left > 0) {
+            const ssize_t got = ::pread(file_.fd(), p, (size_t)left, (off_t)at);
+            if (got < 0 && errno == EINTR) continue;
+            STRIX_CHECK(got > 0, "NgramTableRows: reading the resident table '", path, "' failed: ",
+                        got < 0 ? std::strerror(errno) : "end of file");
+            p += got, left -= (size_t)got, at += (uint64_t)got;
+        }
+    } else {
+        STRIX_CHECK(cache_rows >= 0 && cache_rows <= (1ll << 26), "NgramTableRows: cache_rows = ", cache_rows,
+                    ", expected 0..2^26");
+        slot_row_.resize((size_t)cap_), prev_.resize((size_t)cap_), next_.resize((size_t)cap_);
+        data_.resize((size_t)(cap_ * file_.info().row_dim));
+        where_.reserve((size_t)cap_);
+    }
 }
 
 void NgramTableRows::touch(int32_t s) const {  // move slot s to the front (most recent)
@@ -178,6 +198,15 @@ std::vector<int64_t> NgramTableRows::unique_rows(const int64_t *rows, int64_t n,
 size_t NgramTableRows::fill(const std::vector<int64_t> &uniq, uint16_t *buf) const {
     const NgramTableInfo &info = file_.info();
     const size_t D = (size_t)info.row_dim, rb = info.row_bytes(), vb = D * 2;  // stored / decoded (BF16) row bytes
+    if (resident_) {
+        // Every row is in the arena: no cache lookup, no file read, no lock. The decode is the same host decode the
+        // on-demand path runs, on the reader pool (it parallelises the CPU work exactly as it did the scattered
+        // reads). Returning 0 keeps gather's stats honest: every distinct row counts as served from RAM, none read.
+        parallel_rows(uniq.size(), kReadThreads, [&](size_t m) {
+            ngram_decode_row(info, arena_.data() + (size_t)uniq[m] * rb, buf + m * D);
+        });
+        return 0;
+    }
     std::vector<size_t> miss;
     {
         std::lock_guard<std::mutex> lock(mu_);
@@ -247,6 +276,7 @@ void NgramTableRows::prefetch(const int64_t *rows, int64_t n) const {
 }
 
 void NgramTableRows::clear_cache() const {
+    if (resident_) return;  // no cache to empty: the arena is the data, and it is immutable
     std::lock_guard<std::mutex> lock(mu_);
     where_.clear();
     head_ = tail_ = -1, used_ = 0;
@@ -258,6 +288,8 @@ int64_t NgramTableRows::cache_rows() const {
 }
 
 void NgramTableRows::resize_cache(int64_t rows) const {
+    STRIX_CHECK(!resident_, "NgramTableRows::resize_cache: the table is resident in RAM - it has no LRU cache to "
+                                "resize (ngram-resident = off to get one back)");
     STRIX_CHECK(rows >= 0 && rows <= (1ll << 26), "NgramTableRows::resize_cache: rows = ", rows, ", expected 0..2^26");
     std::lock_guard<std::mutex> lock(mu_);
     // Swapped with fresh containers so the old memory is returned now (clear() / resize() keep the capacity).
@@ -272,6 +304,7 @@ void NgramTableRows::resize_cache(int64_t rows) const {
 }
 
 void NgramTableRows::drop_page_cache() const {
+    if (resident_) return;  // the arena is anonymous RAM; the file was read once at startup and is idle since
     const int rc = ::posix_fadvise(file_.fd(), 0, 0, POSIX_FADV_DONTNEED);  // returns the error number, not errno
     STRIX_CHECK(rc == 0, "NgramTableRows::drop_page_cache: posix_fadvise(DONTNEED) on '", file_.path(), "' failed: ",
                 std::strerror(rc));

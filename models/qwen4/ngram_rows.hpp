@@ -1,14 +1,14 @@
 #pragma once
 
 // PLE n-gram table rows straight from the HF checkpoint's shards - the interim source from before the converted
-// table file (runtime/ngram_table), kept for tests. Reads the 16 BF16 rows of 160 per token
+// table file (models/qwen4/ngram_table), kept for tests. Reads the 16 BF16 rows of 160 per token
 // straight from the checkpoint's 128 `ngram_embedding.shard_N` tensors with pread (~320 B each; one 4 KiB
 // page read per row through the page cache), deduplicated and 32 at a time. Correct and exact - the rows are the
 // checkpoint's own values - but it needs the HF checkpoint next to the converted weights and does no caching. It's the
 // only PLE row source until the table is designed; the designed one replaces it.
 
-#include "runtime/ngram_table.hpp"  // NgramRowSource
-#include "runtime/ple_hash.hpp"
+#include "models/qwen4/ngram_table.hpp"  // NgramRowSource
+#include "models/qwen4/ple_hash.hpp"
 
 #include <cstdint>
 #include <memory>

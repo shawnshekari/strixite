@@ -6,7 +6,7 @@
 // logit). The output is what linear_q4_experts_gather / _combine consume: ids
 // [M, A] int32 and coef [M, A] F32, A = k (+ 1 with the shared slot), the
 // shared expert being the stacked experts' row block `shared_id`
-// (formats/merge_plan: expert #E).
+// (models/qwen4/merge_plan: expert #E).
 //
 // Selection is on the logits (softmax is monotone, so it's the same set and
 // order as selecting on the probabilities): largest first, a tie goes to the

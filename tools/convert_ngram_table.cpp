@@ -1,5 +1,5 @@
 // Offline converter for the PLE n-gram table: the HF checkpoint's 128 `ngram_embedding.shard_N` tensors (BF16, rows
-// of 160) -> <out>/ngram.table (formats/ngram_table.hpp), BF16 exact, rows
+// of 160) -> <out>/ngram.table (models/qwen4/ngram_table_file.hpp), BF16 exact, rows
 // in table order, compression off for the file. The hashing constants and the checkpoint fingerprint go in the
 // header. Afterwards re-reads a sample of rows through the finished file and compares them with the source.
 //
@@ -7,8 +7,8 @@
 
 #include "common/args.hpp"
 #include "common/check.hpp"
-#include "formats/convert_qwen4exp.hpp"
-#include "formats/ngram_table.hpp"
+#include "models/qwen4/convert_qwen4exp.hpp"
+#include "models/qwen4/ngram_table_file.hpp"
 #include "formats/safetensors.hpp"
 
 #include <fcntl.h>

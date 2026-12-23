@@ -1,4 +1,4 @@
-#include "formats/merge_plan.hpp"
+#include "models/qwen4/merge_plan.hpp"
 
 #include "common/check.hpp"
 

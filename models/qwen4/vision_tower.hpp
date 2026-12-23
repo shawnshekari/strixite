@@ -40,7 +40,7 @@ struct VisionTowerDims {
     int64_t head_dim() const { return hidden / heads; }
 };
 
-// Scratch pointers for one tower forward (the caller owns the memory - runtime/qwen4exp.cpp, the session).
+// Scratch pointers for one tower forward (the caller owns the memory - models/qwen4/qwen4exp.cpp, the session).
 // Required element counts are scratch_bytes() below; act dtype throughout except idx (int32) / w (FP32).
 struct TowerScratch {
     void *pixel_values = nullptr;  // [n, patch_in]: the caller's upload

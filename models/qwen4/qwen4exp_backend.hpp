@@ -3,7 +3,7 @@
 // LmBackend on the real model: one Qwen4ExpSession (BF16 activations, WMMA prefill - the shipping settings) and one
 // Qwen4ExpSnapshot slot.
 
-#include "runtime/qwen4exp.hpp"
+#include "models/qwen4/qwen4exp.hpp"
 #include "serve/engine.hpp"
 
 #include <functional>
@@ -15,8 +15,8 @@ namespace strix {
 class Qwen4ExpBackend : public LmBackend {
 public:
     // mtp_vocab: the draft's vocabulary (Qwen4ExpSession::set_mtp_vocab), 0 = the whole one.
-    // precision: the kernel-step choices (runtime/qwen4exp.hpp PrecisionOptions; all exact by default).
-    // kv: the attention layers' K/V cache format (runtime/qwen4exp.hpp KvFormat).
+    // precision: the kernel-step choices (models/qwen4/qwen4exp.hpp PrecisionOptions; all exact by default).
+    // kv: the attention layers' K/V cache format (models/qwen4/qwen4exp.hpp KvFormat).
     // n_seqs: conversations held at once (Qwen4ExpSession's slots, each at the full capacity); 1 = today's serving.
     // kv_generations: the K/V generations per slot (Qwen4ExpSession; the kv-generations config key, default
     // kKvGenerationDefault).
@@ -80,6 +80,11 @@ public:
     bool has_vision() const override { return model_.has_vision(); }
     int64_t max_positions() const override { return model_.dims().max_positions(); }
     LogitRows forward_image_prefill(const std::vector<int32_t> &ids, const PrefillImage &image,
+                                    const std::vector<int64_t> &pos3, int64_t n_logits, bool cands,
+                                    int64_t n_valid, const LogitMasks *masks = nullptr) override {
+        return forward_image_prefill(0, ids, image, pos3, n_logits, cands, n_valid, masks);
+    }
+    LogitRows forward_image_prefill(int seq, const std::vector<int32_t> &ids, const PrefillImage &image,
                                     const std::vector<int64_t> &pos3, int64_t n_logits, bool cands,
                                     int64_t n_valid, const LogitMasks *masks = nullptr) override;
     void keep_verify() override { session_->keep_verify(); }
@@ -185,5 +190,14 @@ private:
     Qwen4ExpSnapshot &snap(int seq, int slot);
     const Qwen4ExpSnapshot &snap(int seq, int slot) const;
 };
+
+// The module's factory entry (models/README.md "How the server picks a module"): the server names no backend
+// class, it calls this. The known-model-types table lives in models/qwen4/qwen4_dims.hpp
+// (kQwen4FamilyModelTypes); qwen4exp_dims_from_config refuses any other model_type by name when the model loads.
+inline Qwen4ExpBackend create_qwen4_backend(const Qwen4ExpModel &model, int64_t capacity, int64_t chunk,
+                                            bool use_mtp, int64_t mtp_vocab, const PrecisionOptions &precision,
+                                            KvFormat kv, int64_t n_seqs, int64_t kv_generations) {
+    return Qwen4ExpBackend(model, capacity, chunk, use_mtp, mtp_vocab, precision, kv, n_seqs, kv_generations);
+}
 
 }  // namespace strix

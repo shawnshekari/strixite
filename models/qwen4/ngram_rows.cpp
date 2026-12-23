@@ -1,4 +1,4 @@
-#include "runtime/ngram_rows.hpp"
+#include "models/qwen4/ngram_rows.hpp"
 
 #include "common/check.hpp"
 #include "formats/safetensors.hpp"

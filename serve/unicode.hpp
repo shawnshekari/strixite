@@ -39,5 +39,8 @@ std::vector<uint32_t> nfc(const std::vector<uint32_t> &cps);
 
 // Python's str.strip() on UTF-8 text (input must be valid UTF-8).
 std::string python_strip(std::string_view s);
+// Python's str.lstrip() and str.rstrip(): the same, from one end only.
+std::string python_lstrip(std::string_view s);
+std::string python_rstrip(std::string_view s);
 
 }  // namespace strix::unicode

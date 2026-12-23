@@ -8,7 +8,7 @@
 // filesystem compression turned off for the file (a random 320-byte read from a zstd btrfs extent decompresses
 // up to 128 KiB).
 
-#include "runtime/ple_hash.hpp"
+#include "models/qwen4/ple_hash.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -16,7 +16,8 @@
 
 namespace strix {
 
-// Version 2 added the 8-bit row formats and the FP8 table scale; version 1 files (BF16) still read.
+// Version 2 added the 8-bit row formats and the FP8 table scale; version 1 files (BF16) still read. S4G32 is a new
+// dtype value in the same header, so older readers refuse it by its dtype.
 constexpr uint32_t kNgramTableVersion = 2;
 constexpr uint64_t kNgramTableHeaderBytes = 512, kNgramTableDataOffset = 4096;
 // Row formats (the values are tiny - |x| < 0.05 - so 8-bit formats need a
@@ -25,10 +26,13 @@ constexpr uint64_t kNgramTableHeaderBytes = 512, kNgramTableDataOffset = 4096;
 //   FP8E4M3 - row_dim E4M3 (fn: max 448, no inf) codes of x / fp8_scale, one scale for the whole table
 //             (absmax / 448); round to nearest even, saturating.
 //   Q8Row   - a BF16 scale s = bf16(absmax(row) / 127), then row_dim int8 codes q = clamp(rne(x / s), -127, 127).
+//   S4G32   - symmetric 4-bit, per group of 32 values: row_dim / 32 BF16 scales s = bf16(absmax(group) / 7), then
+//             row_dim / 2 bytes of codes q = clamp(rne(x / s), -8, 7) stored as q + 8, even index in the low nibble.
 // Rows decode to BF16 on the host (value in FP32, rounded to BF16 once): the forward sees BF16 rows either way.
-enum class NgramDtype : uint32_t { BF16 = 1, FP8E4M3 = 2, Q8Row = 3 };
+enum class NgramDtype : uint32_t { BF16 = 1, FP8E4M3 = 2, Q8Row = 3, S4G32 = 4 };
+constexpr int64_t kNgramS4Group = 32;
 const char *ngram_dtype_name(NgramDtype d);
-NgramDtype parse_ngram_dtype(const std::string &s);  // "bf16" | "fp8" | "q8"; throws otherwise
+NgramDtype parse_ngram_dtype(const std::string &s);  // "bf16" | "fp8" | "q8" | "s4"; throws otherwise
 
 struct NgramTableInfo {
     int64_t rows = 0, row_dim = 0;
@@ -78,7 +82,7 @@ private:
 };
 
 // Opens and validates a table (magic, version, header size and hash, dtype, the hashing constants, and the file
-// size against rows x row bytes). The data is read by runtime/ngram_table (positioned reads on fd()).
+// size against rows x row bytes). The data is read by models/qwen4/ngram_table (positioned reads on fd()).
 class NgramTableFile {
 public:
     explicit NgramTableFile(const std::string &path);

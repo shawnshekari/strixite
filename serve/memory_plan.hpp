@@ -43,6 +43,9 @@ struct MemoryPlanInput {
     int64_t row_cache_rows = 0;    // ngram-cache-rows as allocated (0: no row cache, e.g. an HF checkpoint source)
     uint64_t row_cache_row_bytes = 0;  // RAM per cached row (data + index)
     int64_t row_cache_min_rows = 0;    // the shrink stops here (NgramTableRows::kDefaultCacheRows)
+    // ngram-resident = on: the RAM the whole resident table holds. It is allocated before this plan runs (with the
+    // model), so MemAvailable already includes it - the plan only names it and offers to give it up. 0: not resident.
+    uint64_t ngram_arena_bytes = 0;
     int64_t slots = 1;                 // total-slots: conversation states allocated (each at the full capacity)
     uint64_t slot_bytes = 0;           // RAM one slot's state costs (slots > 1: the refusal names the count that fits)
     // Paged slot K/V: the bytes one slot's K/V maps at full

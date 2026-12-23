@@ -46,7 +46,7 @@ RUN set -e; mkdir -p /opt/strixite/bin /opt/strixite/lib; \
         ldd build/strix/$b | awk '/=> \/root\/tools\/therock-tarball/ {print $3}' | xargs -r -I{} cp -L {} /opt/strixite/lib/; \
         if ldd build/strix/$b | grep -q "not found"; then echo "Containerfile: $b has unresolved libraries"; ldd build/strix/$b; exit 1; fi; \
     done; \
-    cp deploy/strix-server.conf /opt/strixite/; \
+    cp deploy/strix-server.conf deploy/strix-server-flash-next.conf /opt/strixite/; \
     cp LICENSE THIRD_PARTY.md /opt/strixite/
 # License texts for every library in /opt/strixite/lib: TheRock's own for the ROCm parts, Fedora's for the upstream
 # projects (the directory names match the NOTICE). A package without a license file fails the build.

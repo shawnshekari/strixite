@@ -74,11 +74,13 @@ Tokenizer::Tokenizer(const std::string &path) {
     expect_str(model, "type", "BPE", p + ".model");
     STRIX_CHECK(need(model, "unk_token", p).is_null(), "Tokenizer: ", p, ".model.unk_token must be null");
     expect_bool(model, "byte_fallback", false, p + ".model");
-    expect_bool(model, "ignore_merges", false, p + ".model");
+    ignore_merges_ = need(model, "ignore_merges", p).as_bool(p + ".model.ignore_merges");
     expect_str(model, "continuing_subword_prefix", "", p + ".model");
     expect_str(model, "end_of_word_suffix", "", p + ".model");
     STRIX_CHECK(need(model, "dropout", p).is_null(), "Tokenizer: ", p, ".model.dropout must be null");
-    expect_str(need(root, "normalizer", p), "type", "NFC", p + ".normalizer");
+    const json::Value &normalizer = need(root, "normalizer", p);
+    nfc_ = !normalizer.is_null();
+    if (nfc_) expect_str(normalizer, "type", "NFC", p + ".normalizer");
     const json::Value &pre = need(root, "pre_tokenizer", p);
     expect_str(pre, "type", "Sequence", p + ".pre_tokenizer");
     const auto &pres = need(pre, "pretokenizers", p).as_array(p + ".pre_tokenizer.pretokenizers");
@@ -247,6 +249,13 @@ void Tokenizer::bpe(std::string_view piece, std::vector<int32_t> &out) const {
         out.push_back(byte_id_[(unsigned char)piece[0]]);
         return;
     }
+    if (ignore_merges_) {
+        const auto whole = by_bytes_.find(std::string(piece));
+        if (whole != by_bytes_.end()) {
+            out.push_back(whole->second);
+            return;
+        }
+    }
     struct Sym {
         int32_t id;
         int prev, next;
@@ -285,7 +294,8 @@ void Tokenizer::bpe(std::string_view piece, std::vector<int32_t> &out) const {
 
 void Tokenizer::encode_plain(std::string_view text, std::vector<int32_t> &out) const {
     if (text.empty()) return;
-    const std::vector<uint32_t> cps = unicode::nfc(unicode::decode_utf8(text, "Tokenizer::encode"));
+    std::vector<uint32_t> cps = unicode::decode_utf8(text, "Tokenizer::encode");
+    if (nfc_) cps = unicode::nfc(cps);
     for (const auto &[b, e] : pretokenize(cps)) bpe(unicode::encode_utf8(cps, b, e), out);
 }
 

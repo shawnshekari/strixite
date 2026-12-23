@@ -174,15 +174,13 @@ __device__ inline bool expert_id_ok(int32_t id, int64_t E, uint32_t *err, int64_
 
 // Lane partial of dot(W row, x) over the chunks c = ks*warp + lane (mod
 // KS*warp) of chunk range [0, chunks); chunk c covers codes 32c..32c+31.
-// HB: the row's high-bit plane (kernels/qsplit.hpp) - 0 for Q4, 1 for Q5.
-template <typename T, int G, int HB = 0>
+// BITS: the rows' code format (kernels/qsplit.hpp) - 4 (Q4), 5 (Q5) or 8 (Q8).
+template <typename T, int G, int BITS = 4>
 __device__ inline float q4_row_partial(const uint8_t *qrow, const uint16_t *srow, const uint16_t *mrow, const T *xrow,
                                        int64_t chunks, int ks, int KS, int lane, int64_t K = 0) {
     float acc = 0.f;
     for (int64_t c = (int64_t)ks * warpSize + lane; c < chunks; c += (int64_t)KS * warpSize) {
-        uint4 packed = reinterpret_cast<const uint4 *>(qrow)[c];
-        uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
-        const QHigh32<HB> hb = QHigh32<HB>::load(qrow, K, c * kChunk);
+        const QChunk32<BITS> codes = QChunk32<BITS>::load(qrow, K, c * kChunk);
         const float s = bf16_bits_to_f32(srow[c * kChunk / G]);
         const float mn = bf16_bits_to_f32(mrow[c * kChunk / G]);
         float xv[kChunk];
@@ -190,7 +188,7 @@ __device__ inline float q4_row_partial(const uint8_t *qrow, const uint16_t *srow
         float dot = 0.f, xsum = 0.f;
 #pragma unroll
         for (int i = 0; i < kChunk; ++i) {
-            dot = fmaf(xv[i], (float)(((words[i / 8] >> (4 * (i % 8))) & 0xFu) | hb.at(i)), dot);
+            dot = fmaf(xv[i], (float)codes.at(i), dot);
             xsum += xv[i];
         }
         acc = fmaf(s, dot, fmaf(mn, xsum, acc));
@@ -212,7 +210,7 @@ __device__ inline float reduce_row(float v, float *part, int wave, int ks, int K
 }
 
 // Gather: y[m, a, :] = x[m, :] * W[ids[m, a]]^T  (grid: rows, a, m).
-template <typename T, int G, int HB>
+template <typename T, int G, int BITS>
 __global__ void __launch_bounds__(kThreads)
     linear_q4_experts_gather_kernel(const T *x, const uint8_t *q, const uint16_t *scale, const uint16_t *minv,
                                     const int32_t *ids, int64_t E, int64_t A, T *y, int64_t N, int64_t K, int KS,
@@ -226,7 +224,7 @@ __global__ void __launch_bounds__(kThreads)
     float v = 0.f;
     if (ok && n < N) {  // no early return: every wave reaches reduce_row's barrier
         const int64_t row = (int64_t)id * N + n;
-        v = q4_row_partial<T, G, HB>(q + row * qsplit_row_bytes<HB>(K), scale + row * (K / G), minv + row * (K / G),
+        v = q4_row_partial<T, G, BITS>(q + row * q_row_bytes<BITS>(K), scale + row * (K / G), minv + row * (K / G),
                                      x + (int64_t)blockIdx.z * K, K / kChunk, ks, KS, lane, K);
     }
     v = reduce_row(v, part, wave, ks, KS);
@@ -245,7 +243,7 @@ __device__ inline float silu(float v) { return v / (1.0f + expf(-v)); }  // kern
 // computes gate row j and up row j of one expert, then stores h[m, a, j] = silu(g) * u (y [M, A, I]). Bit-identical
 // to the gather then swiglu(): g and u are rounded as their store / reload would, and h is formed as swiglu_bf16 /
 // swiglu_f32 do. Saves the swiglu launch (and the gaps around it) and the [M, A, 2I] round trip.
-template <typename T, int G, int HB>
+template <typename T, int G, int BITS>
 __global__ void __launch_bounds__(kThreads)
     linear_q4_experts_gather_swiglu_kernel(const T *x, const uint8_t *q, const uint16_t *scale, const uint16_t *minv,
                                            const int32_t *ids, int64_t E, int64_t A, T *y, int64_t N, int64_t K,
@@ -260,9 +258,9 @@ __global__ void __launch_bounds__(kThreads)
     if (ok && j < I) {  // no early return: every wave reaches reduce_row's barrier
         const T *xr = x + (int64_t)blockIdx.z * K;
         const int64_t rg = (int64_t)id * N + j, ru = rg + I;
-        vg = q4_row_partial<T, G, HB>(q + rg * qsplit_row_bytes<HB>(K), scale + rg * (K / G), minv + rg * (K / G), xr,
+        vg = q4_row_partial<T, G, BITS>(q + rg * q_row_bytes<BITS>(K), scale + rg * (K / G), minv + rg * (K / G), xr,
                                       K / kChunk, ks, KS, lane, K);
-        vu = q4_row_partial<T, G, HB>(q + ru * qsplit_row_bytes<HB>(K), scale + ru * (K / G), minv + ru * (K / G), xr,
+        vu = q4_row_partial<T, G, BITS>(q + ru * q_row_bytes<BITS>(K), scale + ru * (K / G), minv + ru * (K / G), xr,
                                       K / kChunk, ks, KS, lane, K);
     }
     vg = reduce_row(vg, part_g, wave, ks, KS);
@@ -278,7 +276,7 @@ __global__ void __launch_bounds__(kThreads)
 // Combine: y[m, :] = sum_a coef[m, a] * h[m, a, :] * W[ids[m, a]]^T - one
 // output row is a single A*K-long reduction; lanes walk its chunks flattened
 // across experts, so short expert rows (K=640 is 20 chunks) still fill a wave.
-template <typename T, int G, int HB>
+template <typename T, int G, int BITS>
 __global__ void __launch_bounds__(kThreads)
     linear_q4_experts_combine_kernel(const T *h, const uint8_t *q, const uint16_t *scale, const uint16_t *minv,
                                      const int32_t *ids, const float *coef, int64_t E, int64_t A, T *y, int64_t N,
@@ -295,10 +293,8 @@ __global__ void __launch_bounds__(kThreads)
         for (uint32_t c = (uint32_t)(ks * warpSize + lane); c < (uint32_t)A * kc; c += (uint32_t)(KS * warpSize)) {
             const uint32_t a = c / kc, cc = c % kc;
             const int64_t row = (int64_t)ids[m * A + a] * N + n;
-            const uint8_t *qrow = q + row * qsplit_row_bytes<HB>(K);
-            uint4 packed = reinterpret_cast<const uint4 *>(qrow)[cc];
-            uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
-            const QHigh32<HB> hb = QHigh32<HB>::load(qrow, K, (int64_t)cc * kChunk);
+            const uint8_t *qrow = q + row * q_row_bytes<BITS>(K);
+            const QChunk32<BITS> codes = QChunk32<BITS>::load(qrow, K, (int64_t)cc * kChunk);
             const float s = bf16_bits_to_f32(scale[row * (K / G) + (int64_t)cc * kChunk / G]);
             const float mn = bf16_bits_to_f32(minv[row * (K / G) + (int64_t)cc * kChunk / G]);
             float xv[kChunk];
@@ -306,7 +302,7 @@ __global__ void __launch_bounds__(kThreads)
             float dot = 0.f, xsum = 0.f;
 #pragma unroll
             for (int i = 0; i < kChunk; ++i) {
-                dot = fmaf(xv[i], (float)(((words[i / 8] >> (4 * (i % 8))) & 0xFu) | hb.at(i)), dot);
+                dot = fmaf(xv[i], (float)codes.at(i), dot);
                 xsum += xv[i];
             }
             acc = fmaf(coef[m * A + a], fmaf(s, dot, mn * xsum), acc);
@@ -360,7 +356,7 @@ void launch(const TX *x, const Q4DeviceView &w, TY *y, int64_t M, hipStream_t st
     else launch_mr<TX, TY, kWideRowsPerPass>(x, w, y, M, split_k(w.K), stream);
 }
 
-template <typename T, int HB>
+template <typename T, int BITS>
 void launch_experts(const T *x, const Q4DeviceView &w, int64_t E, const int32_t *ids, const float *coef, int64_t M,
                     int64_t A, T *y, uint32_t *err, hipStream_t stream, bool swiglu) {
     const int64_t N = w.N / E;
@@ -380,13 +376,13 @@ void launch_experts(const T *x, const Q4DeviceView &w, int64_t E, const int32_t 
     dim3 block(kThreads);
 #define STRIX_Q4_EXPERTS(G)                                                                                         \
     if (swiglu)                                                                                                     \
-        linear_q4_experts_gather_swiglu_kernel<T, G, HB><<<dim3(bx, (unsigned)A, (unsigned)M), block, 0, stream>>>( \
+        linear_q4_experts_gather_swiglu_kernel<T, G, BITS><<<dim3(bx, (unsigned)A, (unsigned)M), block, 0, stream>>>( \
             x, w.q, w.scale, w.minv, ids, E, A, y, N, w.K, KS, err);                                                \
     else if (combine)                                                                                               \
-        linear_q4_experts_combine_kernel<T, G, HB><<<dim3(bx, (unsigned)M), block, 0, stream>>>(                    \
+        linear_q4_experts_combine_kernel<T, G, BITS><<<dim3(bx, (unsigned)M), block, 0, stream>>>(                    \
             x, w.q, w.scale, w.minv, ids, coef, E, A, y, N, w.K, KS, err);                                          \
     else                                                                                                            \
-        linear_q4_experts_gather_kernel<T, G, HB><<<dim3(bx, (unsigned)A, (unsigned)M), block, 0, stream>>>(        \
+        linear_q4_experts_gather_kernel<T, G, BITS><<<dim3(bx, (unsigned)A, (unsigned)M), block, 0, stream>>>(        \
             x, w.q, w.scale, w.minv, ids, E, A, y, N, w.K, KS, err);
     switch (w.G) {
         case 32: STRIX_Q4_EXPERTS(32) break;
@@ -414,17 +410,17 @@ void check_no_overlap(const char *fn, const void *in, int64_t in_bytes, const vo
                 out_bytes, " B) overlaps input [", in, ", +", in_bytes, " B)");
 }
 
-// hb: the rows' high-bit plane (kernels/qsplit.hpp) - 0 for Q4, 1 for Q5 (w then holds a Q5 view's pointers and
-// shape: the same fields).
+// bits: the rows' code format (kernels/qsplit.hpp) - 4 (Q4), 5 (Q5) or 8 (Q8); w then holds that view's pointers and
+// shape (the same fields).
 // swiglu (gathers only): W holds [gate | up] rows per expert and y gets h = silu(gate) * up, [M, A, N/2].
 void linear_q4_experts(const char *fn, const void *x, const Q4DeviceView &w, int64_t E, const int32_t *ids,
                        const float *coef, int64_t M, int64_t A, void *y, Act act, uint32_t *err, hipStream_t stream,
-                       int hb = 0, bool swiglu = false) {
+                       int bits = 4, bool swiglu = false) {
     STRIX_CHECK(x != nullptr && y != nullptr && ids != nullptr && err != nullptr, fn, ": null pointer (x=", x,
                 ", y=", y, ", ids=", (const void *)ids, ", err=", (const void *)err, ")");
     check_weight_view(fn, w);
-    STRIX_CHECK(hb == 0 || hb == 1, fn, ": high bits ", hb, ", expected 0 (Q4) or 1 (Q5)");
-    STRIX_CHECK(hb == 0 || w.K % 128 == 0, fn, ": Q5 K = ", w.K, " is not a multiple of 128 (the layout's)");
+    STRIX_CHECK(bits == 4 || bits == 5 || bits == 8, fn, ": ", bits, " bits a code, expected 4 (Q4), 5 (Q5) or 8 (Q8)");
+    STRIX_CHECK(bits == 4 || w.K % 128 == 0, fn, ": Q", bits, " K = ", w.K, " is not a multiple of 128 (the layout's)");
     STRIX_CHECK(E >= 1 && w.N % E == 0, fn, ": weight has ", w.N, " rows, not a multiple of E = ", E, " experts");
     STRIX_CHECK(M >= 1 && M <= 65535, fn, ": M (tokens) = ", M, ", expected 1..65535");
     STRIX_CHECK(A >= 1 && A <= 64 && A <= E, fn, ": A (active experts per token) = ", A, ", expected 1..min(64, E=",
@@ -437,18 +433,19 @@ void linear_q4_experts(const char *fn, const void *x, const Q4DeviceView &w, int
     STRIX_CHECK(!swiglu || N % 2 == 0, fn, ": SwiGLU gather needs an even row count per expert ([gate | up]), got ",
                 N);
     check_no_overlap(fn, x, (combine ? M * A : M) * w.K * es, y, (combine ? M : M * A) * (swiglu ? N / 2 : N) * es);
-    auto go = [&](auto hbc) {
-        constexpr int HB = decltype(hbc)::value;
+    auto go = [&](auto bits_c) {
+        constexpr int BITS = decltype(bits_c)::value;
         if (act == Act::F32)
-            launch_experts<float, HB>(static_cast<const float *>(x), w, E, ids, coef, M, A, static_cast<float *>(y),
+            launch_experts<float, BITS>(static_cast<const float *>(x), w, E, ids, coef, M, A, static_cast<float *>(y),
                                       err, stream, swiglu);
         else
-            launch_experts<uint16_t, HB>(static_cast<const uint16_t *>(x), w, E, ids, coef, M, A,
+            launch_experts<uint16_t, BITS>(static_cast<const uint16_t *>(x), w, E, ids, coef, M, A,
                                          static_cast<uint16_t *>(y), err, stream, swiglu);
     };
-    if (hb == 1) go(std::integral_constant<int, 1>{});
-    else go(std::integral_constant<int, 0>{});
-    STRIX_HIP_CHECK_LAUNCH(fn, " ", act_name(act), " M=", M, " A=", A, " E=", E, " N=", N, " K=", w.K, " G=", w.G,
+    if (bits == 8) go(std::integral_constant<int, 8>{});
+    else if (bits == 5) go(std::integral_constant<int, 5>{});
+    else go(std::integral_constant<int, 4>{});
+    STRIX_HIP_CHECK_LAUNCH(fn, " Q", bits, " ", act_name(act), " M=", M, " A=", A, " E=", E, " N=", N, " K=", w.K, " G=", w.G,
                            swiglu ? " swiglu" : "");
 }
 
@@ -497,13 +494,13 @@ void linear_q4_experts_gather(const void *x, const Q4DeviceView &w, int64_t E, c
 
 void linear_q4_experts_gather_swiglu(const void *x, const Q4DeviceView &w, int64_t E, const int32_t *ids, int64_t M,
                                      int64_t A, void *h, Act act, uint32_t *err, hipStream_t stream) {
-    linear_q4_experts("linear_q4_experts_gather_swiglu", x, w, E, ids, nullptr, M, A, h, act, err, stream, 0, true);
+    linear_q4_experts("linear_q4_experts_gather_swiglu", x, w, E, ids, nullptr, M, A, h, act, err, stream, 4, true);
 }
 
 void linear_q5_experts_gather_swiglu(const void *x, const Q5DeviceView &w, int64_t E, const int32_t *ids, int64_t M,
                                      int64_t A, void *h, Act act, uint32_t *err, hipStream_t stream) {
     linear_q4_experts("linear_q5_experts_gather_swiglu", x, {w.q, w.scale, w.minv, w.N, w.K, w.G}, E, ids, nullptr, M,
-                      A, h, act, err, stream, 1, true);
+                      A, h, act, err, stream, 5, true);
 }
 
 void linear_q4_experts_combine(const void *h, const Q4DeviceView &w, int64_t E, const int32_t *ids,
@@ -516,7 +513,7 @@ void linear_q4_experts_combine(const void *h, const Q4DeviceView &w, int64_t E, 
 void linear_q5_experts_gather(const void *x, const Q5DeviceView &w, int64_t E, const int32_t *ids, int64_t M,
                               int64_t A, void *y, Act act, uint32_t *err, hipStream_t stream) {
     linear_q4_experts("linear_q5_experts_gather", x, {w.q, w.scale, w.minv, w.N, w.K, w.G}, E, ids, nullptr, M, A, y,
-                      act, err, stream, 1);
+                      act, err, stream, 5);
 }
 
 void linear_q5_experts_combine(const void *h, const Q5DeviceView &w, int64_t E, const int32_t *ids,
@@ -524,7 +521,27 @@ void linear_q5_experts_combine(const void *h, const Q5DeviceView &w, int64_t E, 
                                hipStream_t stream) {
     STRIX_CHECK(coef != nullptr, "linear_q5_experts_combine: null coef");
     linear_q4_experts("linear_q5_experts_combine", h, {w.q, w.scale, w.minv, w.N, w.K, w.G}, E, ids, coef, M, A, y,
-                      act, err, stream, 1);
+                      act, err, stream, 5);
+}
+
+void linear_q8_experts_gather(const void *x, const Q8DeviceView &w, int64_t E, const int32_t *ids, int64_t M,
+                              int64_t A, void *y, Act act, uint32_t *err, hipStream_t stream) {
+    linear_q4_experts("linear_q8_experts_gather", x, {w.q, w.scale, w.minv, w.N, w.K, w.G}, E, ids, nullptr, M, A, y,
+                      act, err, stream, 8);
+}
+
+void linear_q8_experts_gather_swiglu(const void *x, const Q8DeviceView &w, int64_t E, const int32_t *ids, int64_t M,
+                                     int64_t A, void *h, Act act, uint32_t *err, hipStream_t stream) {
+    linear_q4_experts("linear_q8_experts_gather_swiglu", x, {w.q, w.scale, w.minv, w.N, w.K, w.G}, E, ids, nullptr, M,
+                      A, h, act, err, stream, 8, true);
+}
+
+void linear_q8_experts_combine(const void *h, const Q8DeviceView &w, int64_t E, const int32_t *ids,
+                               const float *coef, int64_t M, int64_t A, void *y, Act act, uint32_t *err,
+                               hipStream_t stream) {
+    STRIX_CHECK(coef != nullptr, "linear_q8_experts_combine: null coef");
+    linear_q4_experts("linear_q8_experts_combine", h, {w.q, w.scale, w.minv, w.N, w.K, w.G}, E, ids, coef, M, A, y,
+                      act, err, stream, 8);
 }
 
 void check_expert_error(const uint32_t *err, const char *what) {

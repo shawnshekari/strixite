@@ -71,13 +71,15 @@ inline void linear_qw_wmma(const void *x, const QWeightView &w, void *y, int64_t
     }
 }
 
-// MoE experts stacked [E*N, K] in Q4 or Q5 (the expert kernels' formats; kernels/linear_q4.hpp, moe_grouped.hpp).
+// MoE experts stacked [E*N, K] in Q4, Q5 or Q8 (the expert kernels' formats; kernels/linear_q4.hpp,
+// moe_grouped.hpp).
 inline void linear_qw_experts_gather(const void *x, const QWeightView &w, int64_t E, const int32_t *ids, int64_t M,
                                      int64_t A, void *y, Act act, uint32_t *err, hipStream_t stream) {
     switch (w.bits) {
         case 4: linear_q4_experts_gather(x, w.q4, E, ids, M, A, y, act, err, stream); return;
         case 5: linear_q5_experts_gather(x, w.q5, E, ids, M, A, y, act, err, stream); return;
-        default: STRIX_FAIL("linear_qw_experts_gather: experts have ", w.bits, " bits, expected 4 or 5");
+        case 8: linear_q8_experts_gather(x, w.q8, E, ids, M, A, y, act, err, stream); return;
+        default: STRIX_FAIL("linear_qw_experts_gather: experts have ", w.bits, " bits, expected 4, 5 or 8");
     }
 }
 // The gather with the SwiGLU in its epilogue: w's expert rows [gate | up], h [M, A, N/2] (bit-identical to the
@@ -88,7 +90,8 @@ inline void linear_qw_experts_gather_swiglu(const void *x, const QWeightView &w,
     switch (w.bits) {
         case 4: linear_q4_experts_gather_swiglu(x, w.q4, E, ids, M, A, h, act, err, stream); return;
         case 5: linear_q5_experts_gather_swiglu(x, w.q5, E, ids, M, A, h, act, err, stream); return;
-        default: STRIX_FAIL("linear_qw_experts_gather_swiglu: experts have ", w.bits, " bits, expected 4 or 5");
+        case 8: linear_q8_experts_gather_swiglu(x, w.q8, E, ids, M, A, h, act, err, stream); return;
+        default: STRIX_FAIL("linear_qw_experts_gather_swiglu: experts have ", w.bits, " bits, expected 4, 5 or 8");
     }
 }
 inline void linear_qw_experts_combine(const void *h, const QWeightView &w, int64_t E, const int32_t *ids,
@@ -97,7 +100,8 @@ inline void linear_qw_experts_combine(const void *h, const QWeightView &w, int64
     switch (w.bits) {
         case 4: linear_q4_experts_combine(h, w.q4, E, ids, coef, M, A, y, act, err, stream); return;
         case 5: linear_q5_experts_combine(h, w.q5, E, ids, coef, M, A, y, act, err, stream); return;
-        default: STRIX_FAIL("linear_qw_experts_combine: experts have ", w.bits, " bits, expected 4 or 5");
+        case 8: linear_q8_experts_combine(h, w.q8, E, ids, coef, M, A, y, act, err, stream); return;
+        default: STRIX_FAIL("linear_qw_experts_combine: experts have ", w.bits, " bits, expected 4, 5 or 8");
     }
 }
 inline void linear_qw_experts_gather_grouped(const void *x, const QWeightView &w, int64_t E, const void *ws,
@@ -106,7 +110,8 @@ inline void linear_qw_experts_gather_grouped(const void *x, const QWeightView &w
     switch (w.bits) {
         case 4: linear_q4_experts_gather_grouped(x, w.q4, E, ws, ws_bytes, M, A, y, act, math, stream); return;
         case 5: linear_q5_experts_gather_grouped(x, w.q5, E, ws, ws_bytes, M, A, y, act, math, stream); return;
-        default: STRIX_FAIL("linear_qw_experts_gather_grouped: experts have ", w.bits, " bits, expected 4 or 5");
+        case 8: linear_q8_experts_gather_grouped(x, w.q8, E, ws, ws_bytes, M, A, y, act, math, stream); return;
+        default: STRIX_FAIL("linear_qw_experts_gather_grouped: experts have ", w.bits, " bits, expected 4, 5 or 8");
     }
 }
 // The grouped gather with the SwiGLU in its epilogue (MoeMath::WmmaF16 kinds; kernels/moe_grouped.hpp).
@@ -116,7 +121,8 @@ inline void linear_qw_experts_gather_grouped_swiglu(const void *x, const QWeight
     switch (w.bits) {
         case 4: linear_q4_experts_gather_grouped_swiglu(x, w.q4, E, ws, ws_bytes, M, A, h, act, math, stream, h_f16); return;
         case 5: linear_q5_experts_gather_grouped_swiglu(x, w.q5, E, ws, ws_bytes, M, A, h, act, math, stream, h_f16); return;
-        default: STRIX_FAIL("linear_qw_experts_gather_grouped_swiglu: experts have ", w.bits, " bits, expected 4 or 5");
+        case 8: linear_q8_experts_gather_grouped_swiglu(x, w.q8, E, ws, ws_bytes, M, A, h, act, math, stream, h_f16); return;
+        default: STRIX_FAIL("linear_qw_experts_gather_grouped_swiglu: experts have ", w.bits, " bits, expected 4, 5 or 8");
     }
 }
 inline void linear_qw_experts_combine_grouped(const void *h, const QWeightView &w, int64_t E, const int32_t *ids,
@@ -133,7 +139,11 @@ inline void linear_qw_experts_combine_grouped(const void *h, const QWeightView &
             linear_q5_experts_combine_grouped(h, w.q5, E, ids, coef, ws, ws_bytes, partial, M, A, y, act, math, stream,
                                               shared, h_f16);
             return;
-        default: STRIX_FAIL("linear_qw_experts_combine_grouped: experts have ", w.bits, " bits, expected 4 or 5");
+        case 8:
+            linear_q8_experts_combine_grouped(h, w.q8, E, ids, coef, ws, ws_bytes, partial, M, A, y, act, math, stream,
+                                              shared, h_f16);
+            return;
+        default: STRIX_FAIL("linear_qw_experts_combine_grouped: experts have ", w.bits, " bits, expected 4, 5 or 8");
     }
 }
 

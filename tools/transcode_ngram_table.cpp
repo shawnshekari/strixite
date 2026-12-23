@@ -1,14 +1,15 @@
-// transcode_ngram_table: a BF16 ngram.table (tools/convert_ngram_table) -> the same table in an 8-bit row format
-// (formats/ngram_table.hpp: fp8 = E4M3 with one table scale, q8 = int8 with a BF16 scale per row). Streams the
+// transcode_ngram_table: a BF16 ngram.table (tools/convert_ngram_table) -> the same table in a smaller row format
+// (models/qwen4/ngram_table_file.hpp: fp8 = E4M3 with one table scale, q8 = int8 with a BF16 scale per row, s4 = symmetric
+// 4-bit with a BF16 scale per 32 values). Streams the
 // input in chunks; FP8 first scans it for the table's absmax (scale = absmax / 448). Encodes on every core, then
 // verifies a sample of rows read back through the runtime reader: decode(encode(row)) bit for bit, and reports the
 // relative row error against the BF16 rows (median / p99 / max) as a JSON line on stdout.
 //
-// Usage: transcode_ngram_table --in PATH/ngram.table --out DIR --dtype fp8|q8 --git HASH
+// Usage: transcode_ngram_table --in PATH/ngram.table --out DIR --dtype fp8|q8|s4 --git HASH
 
 #include "common/check.hpp"
-#include "formats/ngram_table.hpp"
-#include "runtime/ngram_table.hpp"
+#include "models/qwen4/ngram_table_file.hpp"
+#include "models/qwen4/ngram_table.hpp"
 
 #include <unistd.h>
 
@@ -61,7 +62,7 @@ void for_chunks(int64_t total, int64_t chunk, unsigned threads, Fn fn) {
 
 int run(int argc, char **argv) {
     std::string in_path, out_dir, dtype_s, git;
-    STRIX_CHECK(argc % 2 == 1, "usage: transcode_ngram_table --in PATH --out DIR --dtype fp8|q8 --git HASH");
+    STRIX_CHECK(argc % 2 == 1, "usage: transcode_ngram_table --in PATH --out DIR --dtype fp8|q8|s4 --git HASH");
     for (int i = 1; i < argc; i += 2) {
         const std::string k = argv[i], v = argv[i + 1];
         if (k == "--in") in_path = v;
@@ -71,9 +72,9 @@ int run(int argc, char **argv) {
         else STRIX_FAIL("transcode_ngram_table: unknown option '", k, "'");
     }
     STRIX_CHECK(!in_path.empty() && !out_dir.empty() && !dtype_s.empty() && !git.empty(),
-                "usage: transcode_ngram_table --in PATH --out DIR --dtype fp8|q8 --git HASH");
+                "usage: transcode_ngram_table --in PATH --out DIR --dtype fp8|q8|s4 --git HASH");
     const NgramDtype dtype = parse_ngram_dtype(dtype_s);
-    STRIX_CHECK(dtype != NgramDtype::BF16, "transcode_ngram_table: --dtype bf16 is the input format; use fp8 or q8");
+    STRIX_CHECK(dtype != NgramDtype::BF16, "transcode_ngram_table: --dtype bf16 is the input format; use fp8, q8 or s4");
     const NgramTableFile in(in_path);
     STRIX_CHECK(in.info().dtype == NgramDtype::BF16, "transcode_ngram_table: '", in_path, "' is ",
                 ngram_dtype_name(in.info().dtype), ", expected a BF16 table");

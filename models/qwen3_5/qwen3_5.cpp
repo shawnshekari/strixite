@@ -1,4 +1,4 @@
-#include "runtime/qwen3_5.hpp"
+#include "models/qwen3_5/qwen3_5.hpp"
 
 #include "common/hip_check.hpp"
 #include "kernels/attention.hpp"
@@ -33,7 +33,7 @@ const TensorInfo &get(const SafetensorsFile &f, const std::string &name, Dtype d
     return t;
 }
 
-// Row-concatenated BF16 weights, all [*, K], uploaded as stored (formats/merge_plan's groups).
+// Row-concatenated BF16 weights, all [*, K], uploaded as stored (models/qwen4/merge_plan's groups).
 DeviceBuffer<uint16_t> bf16_rows(const SafetensorsFile &f, const std::vector<std::string> &names, int64_t K,
                                  std::vector<int64_t> rows) {
     STRIX_CHECK(names.size() == rows.size() && !names.empty(), "bf16_rows: ", names.size(), " names, ", rows.size(),

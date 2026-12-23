@@ -49,7 +49,8 @@ const char *placeholder(ConfigOption::Kind k) {
 
 }  // namespace
 
-ServerSettings::ServerSettings(std::vector<ConfigOption> options) : options_(std::move(options)) {
+ServerSettings::ServerSettings(std::vector<ConfigOption> options, std::string models_dir)
+    : options_(std::move(options)), models_dir_(std::move(models_dir)) {
     STRIX_CHECK(!options_.empty(), "ServerSettings: empty option table");
     settings_.reserve(options_.size());
     for (size_t i = 0; i < options_.size(); ++i) {
@@ -115,11 +116,24 @@ void ServerSettings::load_file(const std::string &path) {
         STRIX_CHECK(!value.empty(), where, ": ", key, " has an empty value; expected ", placeholder(options_[i].kind));
         validate(i, value, where);
         const ConfigOption::Kind k = options_[i].kind;
-        if (k == ConfigOption::Kind::Path || (k == ConfigOption::Kind::PathOrOff && value != "off"))
-            STRIX_CHECK(value[0] == '/', where, ": ", key, " = '", value,
-                        "' is relative; expected an absolute path (a file's paths can't depend on the working directory)");
+        std::string stored = value;
+        if (k == ConfigOption::Kind::Path || (k == ConfigOption::Kind::PathOrOff && value != "off")) {
+            // A file's path may stand in for the models directory with the literal prefix "$STRIX_MODELS_DIR/";
+            // flags keep their own values, and Text options keep the prefix as text.
+            static const std::string prefix = "$STRIX_MODELS_DIR/";
+            if (value.rfind(prefix, 0) == 0) {
+                STRIX_CHECK(!models_dir_.empty(), where, ": ", key, " = '", value, "' starts with ", prefix,
+                            " but the settings carry no models directory to expand it with");
+                stored = models_dir_;
+                if (stored.back() != '/') stored += '/';  // the prefix's own slash was consumed with it
+                stored += value.substr(prefix.size());
+            }
+            STRIX_CHECK(stored[0] == '/', where, ": ", key, " = '", value,
+                        "' is relative; expected an absolute path (a file's paths can't depend on the working "
+                        "directory)");
+        }
         seen_at[i] = std::to_string(line);
-        settings_[i] = {value, "file:" + std::to_string(line)};
+        settings_[i] = {stored, "file:" + std::to_string(line)};
     }
     STRIX_CHECK(f.eof(), "config file '", path, "': read error");
 }
@@ -221,12 +235,12 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
     using K = ConfigOption::Kind;
     const ServerConfig server;
     const PromptCache::Options cache;
-    const std::string ckpt = models_dir + "/Qwen3.8-Flash-Next";
+    const std::string ckpt = models_dir + "/Qwen4-35B-A3B";
     return {
-        {"weights", K::Path, 0, 0, models_dir + "/converted/Qwen3.8-Flash-Next.U-gdn_in-g128/weights.strixw",
-         "converted weights (strixw); the shipping layout U - gdn_in - g128 by default"},
-        {"ngram", K::Path, 0, 0, models_dir + "/converted/Qwen3.8-Flash-Next.ngram-q8/ngram.table",
-         "the n-gram table (int8 rows)"},
+        {"weights", K::Path, 0, 0, models_dir + "/converted/Qwen4-35B-A3B.q8/weights.strixw",
+         "converted weights (strixw); the Q8-everywhere layout by default"},
+        {"ngram", K::Path, 0, 0, models_dir + "/converted/Qwen4-35B-A3B.ngram-s4/ngram.table",
+         "the n-gram table (S4G32 rows: symmetric 4-bit per group of 32)"},
         {"vision", K::OnOff, 0, 0, "on",
          "image input: load vision.strixw from the weights' directory, allow image parts "
          "(data: URLs only); off keeps image parts the 400, loads no tower, and serves no image kernels"},
@@ -234,7 +248,7 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
          "how many images may decode / resize / pack at once (on the request threads; each one's worst case "
          "is a few hundred MB of transient host RAM): an image request past the limit is refused with a "
          "retryable 503, never queued into a memory spike"},
-        {"tokenizer", K::Path, 0, 0, ckpt + "/tokenizer.json", "tokenizer.json"},
+        {"tokenizer", K::Path, 0, 0, ckpt + "/tokenizer-compat/tokenizer.json", "tokenizer.json (the checkpoint's)"},
         {"generation-config", K::Path, 0, 0, ckpt + "/generation_config.json",
          "generation_config.json: the sampling defaults (temperature, top_k, top_p)"},
         {"host", K::Text, 0, 0, server.host, "address to listen on"},
@@ -243,20 +257,22 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
          "seconds a connection may go silent while its request body is still arriving before the read is abandoned "
          "and a retryable 408 goes out; per-read inactivity, not total upload time (httplib's default was 5 s, too "
          "short for multi-MB histories over weak Wi-Fi - strixite #15)"},
-        {"capacity", K::Int, 4096, 1 << 20, "524288", "positions per session (at most 262144 x rope-yarn-factor)"},
+        {"capacity", K::Int, 4096, 1 << 20, "524288",
+         "positions per session (at most the model's trained positions x rope-yarn-factor; the served model trains "
+         "1048576)"},
         {"total-slots", K::Int, 1, 8, "2",
-         "conversations served at once, each its own state at the full capacity (one slot's state is ~8 GiB at 512k "
-         "with 8-bit K/V); requests past them wait in arrival order. Startup refuses a count the memory doesn't hold, "
-         "naming the one that fits"},
+         "conversations served at once, each its own state at the full capacity (one state is ~7 GiB at 512k with "
+         "8-bit K/V on the served model); requests past them wait in arrival order. Startup refuses a count the "
+         "memory doesn't hold, naming the one that fits"},
         {"kv-generations", K::Int, 0, 4096, "0",
          "K/V generations per slot (0 = auto: the most, up to 1024, that fit the slots and capacity under the 32 TiB "
-         "address-space ceiling - 1024 at 1-2 slots of 512k, fewer past that; startup logs the count): when a slot switches conversations, the finished one's K/V pages leave (parked "
+         "address-space ceiling - 1024 at the served 512k capacity, fewer past that; startup logs the count): when a slot switches conversations, the finished one's K/V pages leave (parked "
          "into the prompt cache, or released) and the next conversation maps at addresses the process never used "
          "(one-use addresses: re-using a released address on this GPU reads wrong memory silently). Each switch "
          "spends one slot generation and one parked generation; a conversation that continues in its slot spends "
          "none. Near the last the session is rebuilt on the loaded model and the budget starts over (kv-renew-margin); "
          "past it, the switch is refused cleanly and /metrics' generation gauges are at capacity. Address space, not RAM: "
-         "each generation takes one slot's K/V carve (~8.2 GiB at 512k q8) in every slot region and in the parked "
+         "each generation takes one slot's K/V carve (~7 GiB at 512k q8 on the served model) in every slot region and in the parked "
          "region, so (total-slots + 1) x generations x the carve must fit in 32 TiB; an explicit count that doesn't "
          "fails startup, naming the most that fit"},
         {"kv-renew-margin", K::Int, 0, 1024, "16",
@@ -265,8 +281,9 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
          "session is rebuilt on the loaded model - the budget starts over without a restart; the weights and the "
          "prompt cache stay, conversations come back from the cache. Takes seconds (the disk writes). 0 = off: past "
          "the last generation a switch is refused and only a restart reclaims"},
-        {"rope-yarn-factor", K::Number, 1, 8, "2",
-         "YaRN context extension: positions as trained (262144) x this; 1 = off (RoPE as trained). A change makes "
+        {"rope-yarn-factor", K::Number, 1, 8, "1",
+         "YaRN context extension: positions as trained x this (the served model trains 1048576); 1 = off (RoPE as "
+         "trained). A change makes "
          "the prompt cache's entries from the other setting unusable (dropped at startup)"},
         {"chunk", K::Int, 1, 16384, "16384", "prefill chunk in tokens; progress and cancellation are checked per chunk"},
         {"chunk-shared", K::Int, 0, 16384, "2048",
@@ -304,13 +321,19 @@ std::vector<ConfigOption> strix_server_options(const std::string &models_dir) {
         {"kv-cache", K::Text, 0, 0, "q8",
          "attention K/V cache: q8 (8 bits, layout c: ~56% of bf16's memory and prompt-cache bytes) or bf16"},
         {"mtp", K::OnOff, 0, 0, "on", "MTP drafting"},
-        // MTP defaults: chained drafts at margin 1.5 with a 65536-id draft vocabulary, 7 drafts (reasons in
+        // MTP defaults: chained drafts at margin 1.5 with a 65536-id draft vocabulary, 3 drafts (reasons in
         // deploy/strix-server.conf).
-        {"mtp-draft", K::Int, 1, 15, "7", "MTP: most drafts per verify (the head chained)"},
+        {"mtp-draft", K::Int, 1, 15, "3", "MTP: most drafts per verify (the head chained)"},
         {"mtp-margin", K::Number, 0, 100, "1.5", "MTP: draft only while the top-1 logit margin is at least this"},
         {"mtp-vocab", K::Int, 0, 1 << 30, "65536", "MTP: drafts are scored over token ids [0, N); 0 = the whole vocabulary"},
         {"ngram-cache-rows", K::Int, 0, 1 << 26, std::to_string(kServedNgramCacheRows),
-         "the n-gram table's LRU row cache in rows (320 B each, plus index); 0 = none"},
+         "the n-gram table's LRU row cache in rows (a row is the table's values widened to BF16 plus 64 B of cache "
+         "structure - 320 B each on the served table); 0 = none"},
+        {"ngram-resident", K::OnOff, 0, 0, "off",
+         "keep the whole n-gram table in one immutable RAM arena instead of reading rows from SSD on demand: no LRU "
+         "cache (ngram-cache-rows is ignored), no page-cache contention. The table's RAM (10.7 GiB for the served "
+         "S4G32 table) is held up front; the memory plan pays the rest of its rule by turning the RAM caches "
+         "down, and names ngram-resident = off when even that is short"},
         {"log-level", K::Text, 0, 0, "info",
          "the least severe log lines printed: error, warn, info (each request's block, startup) or debug (+ the "
          "per-request MTP / PLE / cache detail rows and the prompt cache writer's lines)"},

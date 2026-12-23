@@ -3,7 +3,7 @@
 // SwiGLU activation (Swish-gated linear unit) between an MLP's gate/up and
 // down projections: h = silu(gate) * up, silu(v) = v * sigmoid(v).
 //
-// Input is the merged gate_up projection's output (formats/merge_plan):
+// Input is the merged gate_up projection's output (models/qwen4/merge_plan):
 // each row is [gate (I) | up (I)]. That covers the 0.8B dense MLP
 // ([M, 2I]), and qwen4_exp's routed + shared experts (the expert gather's
 // [M, A, 2I] output is M*A such rows). Math is FP32; BF16 rounds where the

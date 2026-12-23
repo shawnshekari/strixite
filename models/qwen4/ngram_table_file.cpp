@@ -1,4 +1,4 @@
-#include "formats/ngram_table.hpp"
+#include "models/qwen4/ngram_table_file.hpp"
 
 #include "common/check.hpp"
 #include "formats/strixw.hpp"  // strix_hash64
@@ -52,8 +52,12 @@ std::vector<uint8_t> encode(const NgramTableInfo &in) {
 void check_info(const NgramTableInfo &in, const std::string &where) {
     STRIX_CHECK(in.rows >= 1 && in.rows <= (1ll << 40), where, ": rows = ", in.rows, ", expected 1..2^40");
     STRIX_CHECK(in.row_dim >= 1 && in.row_dim <= 65536, where, ": row_dim = ", in.row_dim, ", expected 1..65536");
-    STRIX_CHECK(in.dtype == NgramDtype::BF16 || in.dtype == NgramDtype::FP8E4M3 || in.dtype == NgramDtype::Q8Row, where,
-                ": dtype ", (uint32_t)in.dtype, ", expected 1 (BF16), 2 (FP8E4M3) or 3 (Q8Row)");
+    STRIX_CHECK(in.dtype == NgramDtype::BF16 || in.dtype == NgramDtype::FP8E4M3 || in.dtype == NgramDtype::Q8Row ||
+                    in.dtype == NgramDtype::S4G32,
+                where, ": dtype ", (uint32_t)in.dtype, ", expected 1 (BF16), 2 (FP8E4M3), 3 (Q8Row) or 4 (S4G32)");
+    if (in.dtype == NgramDtype::S4G32)
+        STRIX_CHECK(in.row_dim % kNgramS4Group == 0, where, ": row_dim ", in.row_dim, " is not a multiple of the S4G32 group ",
+                    kNgramS4Group);
     if (in.dtype == NgramDtype::FP8E4M3)
         STRIX_CHECK(std::isfinite(in.fp8_scale) && in.fp8_scale > 0, where, ": FP8 table scale ", in.fp8_scale,
                     ", expected finite > 0");
@@ -92,6 +96,7 @@ const char *ngram_dtype_name(NgramDtype d) {
     case NgramDtype::BF16: return "bf16";
     case NgramDtype::FP8E4M3: return "fp8";
     case NgramDtype::Q8Row: return "q8";
+    case NgramDtype::S4G32: return "s4";
     }
     return "?";
 }
@@ -100,7 +105,8 @@ NgramDtype parse_ngram_dtype(const std::string &s) {
     if (s == "bf16") return NgramDtype::BF16;
     if (s == "fp8") return NgramDtype::FP8E4M3;
     if (s == "q8") return NgramDtype::Q8Row;
-    STRIX_FAIL("n-gram table dtype '", s, "', expected bf16, fp8 or q8");
+    if (s == "s4") return NgramDtype::S4G32;
+    STRIX_FAIL("n-gram table dtype '", s, "', expected bf16, fp8, q8 or s4");
 }
 
 uint64_t NgramTableInfo::row_bytes() const {
@@ -108,6 +114,7 @@ uint64_t NgramTableInfo::row_bytes() const {
     case NgramDtype::BF16: return (uint64_t)row_dim * 2;
     case NgramDtype::FP8E4M3: return (uint64_t)row_dim;
     case NgramDtype::Q8Row: return (uint64_t)row_dim + 2;
+    case NgramDtype::S4G32: return (uint64_t)(row_dim / kNgramS4Group * 2 + row_dim / 2);
     }
     STRIX_FAIL("NgramTableInfo::row_bytes: dtype ", (uint32_t)dtype);
 }
@@ -159,6 +166,30 @@ void ngram_encode_rows(const NgramTableInfo &info, const uint16_t *bf16, int64_t
             }
         }
         return;
+    case NgramDtype::S4G32: {
+        STRIX_CHECK(D % kNgramS4Group == 0, "ngram_encode_rows: row_dim ", D, " is not a multiple of ", kNgramS4Group);
+        const int64_t groups = D / kNgramS4Group, rb = (int64_t)info.row_bytes();
+        for (int64_t r = 0; r < n; ++r) {
+            const uint16_t *x = bf16 + r * D;
+            uint8_t *o = out + r * rb, *codes = o + groups * 2;
+            std::memset(codes, 0, (size_t)(D / 2));
+            for (int64_t g = 0; g < groups; ++g) {
+                const uint16_t *xg = x + g * kNgramS4Group;
+                float amax = 0;
+                for (int64_t k = 0; k < kNgramS4Group; ++k) amax = std::max(amax, std::fabs(bf16_to_f32(xg[k])));
+                const uint16_t sb = f32_to_bf16(amax / 7.0f);
+                const float s = bf16_to_f32(sb);
+                std::memcpy(o + g * 2, &sb, 2);
+                for (int64_t k = 0; k < kNgramS4Group; ++k) {
+                    const float q = s > 0 ? std::nearbyint(bf16_to_f32(xg[k]) / s) : 0.0f;
+                    const int64_t i = g * kNgramS4Group + k;
+                    const uint8_t code = (uint8_t)((int)std::max(-8.0f, std::min(7.0f, q)) + 8);
+                    codes[i / 2] |= (uint8_t)(i % 2 ? code << 4 : code);
+                }
+            }
+        }
+        return;
+    }
     }
     STRIX_FAIL("ngram_encode_rows: dtype ", (uint32_t)info.dtype);
 }
@@ -175,6 +206,21 @@ void ngram_decode_row(const NgramTableInfo &info, const uint8_t *in, uint16_t *b
         std::memcpy(&sb, in, 2);
         const float s = bf16_to_f32(sb);
         for (int64_t k = 0; k < D; ++k) bf16[k] = f32_to_bf16((float)(int8_t)in[2 + k] * s);
+        return;
+    }
+    case NgramDtype::S4G32: {
+        const int64_t groups = D / kNgramS4Group;
+        const uint8_t *codes = in + groups * 2;
+        for (int64_t g = 0; g < groups; ++g) {
+            uint16_t sb;
+            std::memcpy(&sb, in + g * 2, 2);
+            const float s = bf16_to_f32(sb);
+            for (int64_t k = 0; k < kNgramS4Group; ++k) {
+                const int64_t i = g * kNgramS4Group + k;
+                const int code = i % 2 ? codes[i / 2] >> 4 : codes[i / 2] & 15;
+                bf16[i] = f32_to_bf16((float)(code - 8) * s);
+            }
+        }
         return;
     }
     }

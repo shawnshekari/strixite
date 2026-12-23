@@ -1,11 +1,14 @@
 #include "serve/http_server.hpp"
 
 #include "common/check.hpp"
+#include "serve/chat_qwen4.hpp"
 #include "serve/chat_template.hpp"
 #include "serve/log.hpp"
 #include "serve/openai.hpp"
+#include "serve/responses.hpp"
 #include <httplib.h>  // third_party/cpp-httplib (vendored, SYSTEM include)
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -14,6 +17,7 @@
 #include <mutex>
 #include <optional>
 #include <random>
+#include <thread>
 
 namespace strix {
 
@@ -187,18 +191,431 @@ int HttpServer::bind() {
 
 void HttpServer::serve() { svr_->listen_after_bind(); }
 void HttpServer::stop() {
+    stopping_ = true;  // open /v1/responses connections end within their next poll
     if (svr_) svr_->stop();
+}
+
+HttpServer::PreparedChat HttpServer::prepare_chat(int64_t id, const httplib::Request &req, ChatRequest &cr,
+                                                  const ResponsesConversation *history,
+                                                  ResponsesConversation *prompt_out) {
+    PreparedChat p;
+    bool thinking_defaulted_off = false;
+    std::string format_row;  // the response_format row of the log block, if one was asked
+    std::string vision_note;  // the "vision" row of the log block, if the request carried images
+    p.gen.logit_bias = checked_logit_bias(cr.logit_bias, tok_.size());
+    // The server's thinking default (config `thinking`) for a request that doesn't say either way.
+    if (!cfg_.thinking_default && !cr.template_options.enable_thinking.has_value() && !thinking_requested(cr)) {
+        cr.template_options.enable_thinking = false;
+        thinking_defaulted_off = true;
+    }
+    // Structured output: the response format compiled (or found compiled) here, on the HTTP thread; a schema
+    // the compiler can't enforce is a 400 naming the keyword and where it is.
+    if (cr.response_format != ChatRequest::ResponseFormat::Text) {
+        const int64_t misses = grammars_.misses();
+        try {
+            p.gen.grammar = cr.response_format == ChatRequest::ResponseFormat::JsonObject
+                              ? grammars_.any_object()
+                              : grammars_.schema(cr.response_schema, "response_format.json_schema.schema");
+        } catch (const Error &e) {
+            // The check's own prefix (function, file:line, condition) goes to the log; the client gets the reason.
+            const std::string full = e.what();
+            const size_t at = full.find("failed: ");
+            throw ApiError(400, at == std::string::npos ? full : full.substr(at + 8), "response_format");
+        }
+        format_row = std::string(cr.response_format == ChatRequest::ResponseFormat::JsonObject ? "json_object"
+                                                                                                : "json_schema") +
+                     (cr.response_schema_name.empty() ? "" : " '" + cr.response_schema_name + "'") + " (grammar " +
+                     (grammars_.misses() > misses ? "compiled" : "cached") + ", " + fmt_n(grammars_.size()) +
+                     " cached)";
+    }
+    STRIX_CHECK(history == nullptr || !history->tokens.empty(), "prepare_chat: request ", id,
+                ": the stored conversation is empty");
+    // The new turns' images (they render as pads), then - on a continuation - the stored conversation's images
+    // ahead of them: the prompt's pads are in that order.
+    const bool new_images = !cr.images.empty();  // image parts (parsed only when the server has a tower)
+    if (prompt_out) {
+        prompt_out->images = history ? history->images : std::vector<std::shared_ptr<const vision::ParsedImage>>{};
+        for (const vision::ParsedImage &im : cr.images)
+            prompt_out->images.push_back(std::make_shared<const vision::ParsedImage>(im));
+    }
+    if (history && !history->images.empty()) {
+        std::vector<vision::ParsedImage> all;
+        all.reserve(history->images.size() + cr.images.size());
+        for (const std::shared_ptr<const vision::ParsedImage> &im : history->images) all.push_back(*im);
+        for (vision::ParsedImage &im : cr.images) all.push_back(std::move(im));
+        cr.images = std::move(all);
+    }
+    const bool vision = !cr.images.empty();
+    // The prompt: the whole conversation rendered, or (history) the stored tokens and the new turns after them.
+    const auto encode_prompt = [&] {
+        std::vector<int32_t> more;
+        try {
+            if (cfg_.protocol == ChatProtocol::Qwen4) {
+                // Segments, each tokenized on its own (serve/chat_qwen4.hpp): the joined text would tokenize
+                // differently across segment boundaries.
+                more = tokenize_segments(
+                    tok_, history ? encode_qwen4_continuation(cr.messages, cr.template_options, history->call_ids,
+                                                              new_images)
+                                  : encode_qwen4_chat(cr.messages, cr.tools.is_null() ? nullptr : &cr.tools,
+                                                      cr.template_options, vision));
+            } else {
+                std::vector<std::pair<size_t, size_t>> plain_spans;  // what the request wrote: never control tokens
+                const std::string prompt =
+                    history ? render_chat_continuation(cr.messages, cr.template_options, &plain_spans, new_images)
+                            : render_chat(cr.messages, cr.tools.is_null() ? nullptr : &cr.tools, cr.template_options,
+                                          &plain_spans, vision);
+                more = tok_.encode(prompt, plain_spans);
+            }
+        } catch (const Error &e) {
+            throw ApiError(400, e.what(), history ? "input" : "messages");
+        }
+        if (!history) {
+            p.gen.prompt = std::move(more);
+            return;
+        }
+        p.gen.prompt = history->tokens;
+        p.gen.prompt.insert(p.gen.prompt.end(), more.begin(), more.end());
+    };
+    encode_prompt();
+    // A user message last (not a tool result): the disk cache keeps this turn as a checkpoint.
+    if (cr.messages.is_array() && !cr.messages.as_array("messages").empty()) {
+        const json::Value &last = cr.messages.as_array("messages").back();
+        const json::Value *role = last.find("role"), *content = last.find("content");
+        const bool tool_results = content && content->is_string() &&
+                                  content->as_string("content").rfind("<tool_response>", 0) == 0;
+        p.gen.user_turn = role && role->is_string() && role->as_string("role") == "user" && !tool_results;
+        // One message, no tools: nothing a later turn extends - its cache entries stay in RAM only.
+        p.gen.one_shot = !history && cr.messages.as_array("messages").size() == 1 &&
+                       (cr.tools.is_null() || (cr.tools.is_array() && cr.tools.as_array("tools").empty()));
+    }
+    p.gen.max_tokens = clamp_max_tokens(cr.max_tokens, (int64_t)p.gen.prompt.size(), engine_.capacity(), p.clamped);
+    // No room to think (max_tokens <= the answer room, no budget asked): render without the think block.
+    if (thinking_left_out(cr, p.gen.max_tokens)) {
+        cr.template_options.enable_thinking = false;
+        p.thinking_skipped = true;
+        encode_prompt();
+        p.gen.max_tokens = clamp_max_tokens(cr.max_tokens, (int64_t)p.gen.prompt.size(), engine_.capacity(), p.clamped);
+    }
+    if (prompt_out) prompt_out->tokens = p.gen.prompt;  // before the image pads expand
+    if (vision) {
+        // The image pipeline: decode + resize + pack on this thread for every image the server hasn't
+        // decoded before (a repeat takes its grid from vision_memo_ and keeps its bytes - the engine
+        // decodes it only if its prefill reaches the block), the template's single pad expanded to each
+        // image's merged rows, and the mRoPE walk + the cache-key stream.
+        // Every failure here is the client's image (a 400 naming what was expected).
+        if (cfg_.vision == nullptr)
+            throw ApiError(400, "image parts need the server's vision tower (config vision)", "messages");
+        // The transient-RAM bound first, before any bytes decode (serve/vision_request.hpp
+        // PreprocessGate): all slots held is a server-load refusal (503, retryable), not the
+        // client's error. The slot releases when the vision block below unwinds.
+        vision::PreprocessGate::Slot preprocess_slot;
+        try {
+            preprocess_slot = vision_gate_.acquire(cfg_.vision_preprocess_limit);
+        } catch (const Error &e) {
+            throw ApiError(503, e.what(), "messages", "server_error");
+        }
+        try {
+            std::vector<vision::ServedImage> images = vision::prepare_images(std::move(cr.images), *cfg_.vision,
+                                                                              &vision_memo_);
+            int64_t decoded = 0;
+            for (const vision::ServedImage &im : images) decoded += !im.prefill.pixel_values.empty();
+            std::vector<int64_t> counts;
+            counts.reserve(images.size());
+            for (const vision::ServedImage &im : images) counts.push_back(im.merged_tokens);
+            const int64_t pre_tokens = (int64_t)p.gen.prompt.size();
+            p.gen.prompt = vision::expand_image_pads(p.gen.prompt, cfg_.vision->image_token_id, counts);
+            vision::VisionPromptPlan plan =
+                vision::plan_vision_prompt(p.gen.prompt, images, cfg_.vision->cfg,
+                                           cfg_.vision->image_token_id, engine_.backend().max_positions());
+            p.gen.image_pos3 = std::move(plan.pos3);
+            p.gen.cache_key = std::move(plan.cache_prompt);
+            p.gen.prefill_images.clear();
+            for (vision::ServedImage &im : images)
+                p.gen.prefill_images.push_back(PrefillImage{std::move(im.prefill), im.row_start, im.rows});
+            // An image block is forwarded whole in one forward (the session's forward limit is
+            // the chunk size): a server configured with a tiny chunk cannot serve big images.
+            const int64_t max_block = engine_.backend().max_chunk();
+            for (const PrefillImage &im : p.gen.prefill_images)
+                if (im.rows > max_block)
+                    throw ApiError(400,
+                                   cat("the image expands to ", im.rows, " rows, past this server's "
+                                       "forward chunk of ", max_block, " (config chunk) - it cannot "
+                                       "be forwarded in one piece"),
+                                   "messages");
+            if (pre_tokens != (int64_t)p.gen.prompt.size())
+                vision_note = std::to_string((long long)images.size()) +
+                              (images.size() == 1 ? " image (" : " images (") +
+                              std::to_string((long long)decoded) + " decoded, " +
+                              std::to_string((long long)(images.size() - decoded)) + " known), " +
+                              std::to_string((long long)plan.merged_rows_total) + " expanded rows (prompt " +
+                              std::to_string((long long)pre_tokens) + " -> " +
+                              std::to_string((long long)p.gen.prompt.size()) + " tokens, rope positions to " +
+                              std::to_string((long long)plan.rope_positions_reached) + ")";
+            p.gen.max_tokens = clamp_max_tokens(cr.max_tokens, (int64_t)p.gen.prompt.size(), engine_.capacity(),
+                                              p.clamped);
+        } catch (const Error &e) {
+            throw ApiError(400, e.what(), "messages");
+        } catch (const std::exception &e) {
+            throw ApiError(400, e.what(), "messages");
+        }
+    }
+    {
+        const size_t msgs = cr.messages.is_array() ? cr.messages.as_array("messages").size() : 0;
+        const size_t tools = cr.tools.is_array() ? cr.tools.as_array("tools").size() : 0;
+        const bool thinking = !(cr.template_options.enable_thinking.has_value() && !*cr.template_options.enable_thinking);
+        p.gen.log_header = header_rows(req, cr.stream, cr.model);
+        p.gen.log_header.emplace_back("prompt", fmt_n((long long)p.gen.prompt.size()) + " tokens, " + fmt_n((long long)msgs) +
+                                                  (msgs == 1 ? " message, " : " messages, ") + fmt_n((long long)tools) +
+                                                  (tools == 1 ? " tool, thinking " : " tools, thinking ") +
+                                                  (p.thinking_skipped      ? "skipped (no room)"
+                                                   : thinking             ? "on"
+                                                   : thinking_defaulted_off ? "off (server default)"
+                                                                          : "off"));
+        p.gen.log_header.emplace_back("max_tokens", max_tokens_text(cr.max_tokens, p.gen.max_tokens));
+        p.gen.log_header.emplace_back("sampling", sampling_text(cr.sampling, cr.seeded, cr.sampling_asked));
+        if (p.gen.logit_bias) p.gen.log_header.emplace_back("logit_bias", logit_bias_text(*p.gen.logit_bias));
+        if (!format_row.empty()) p.gen.log_header.emplace_back("format", format_row);
+        if (!vision_note.empty()) p.gen.log_header.emplace_back("vision", vision_note);
+    }
+    p.gen.id = id, p.gen.stream = cr.stream;
+    if (!cr.seeded) cr.sampling.seed = std::random_device{}();
+    p.gen.sampling = cr.sampling;
+    p.tools = std::make_shared<json::Value>(cr.tools);  // outlives the request inside the engine
+    p.gen.parser.thinking = !(cr.template_options.enable_thinking.has_value() && !*cr.template_options.enable_thinking);
+    p.gen.parser.tools = p.tools->is_null() ? nullptr : p.tools.get();
+    p.gen.parser.stop = cr.stop;
+    p.gen.parser.id_seed = std::random_device{}();
+    p.gen.parser.stream_calls = cr.stream;
+    p.gen.thinking_budget = thinking_budget_for(cr, p.gen.max_tokens);
+    if (cfg_.thinking_cap > 0 && !cr.thinking_budget.has_value() && p.gen.thinking_budget > cfg_.thinking_cap) {
+        p.gen.thinking_budget = cfg_.thinking_cap;
+        p.gen.thinking_budget_grace = cfg_.thinking_cap_grace;
+        p.gen.log_header.emplace_back("thinking", cat("capped to ", fmt_n(cfg_.thinking_cap), " tokens (the answer's "
+                                    "room was larger; +", fmt_n(cfg_.thinking_cap_grace), " grace to a sentence end)"));
+    }
+    return p;
+}
+
+namespace {
+
+// One WebSocket connection's incoming messages, read on a thread of their own so a running response can see a
+// response.cancel or the connection closing (httplib: one thread reads, any thread sends - send is mutex-guarded).
+class WsInbox {
+public:
+    explicit WsInbox(httplib::ws::WebSocket &ws) : ws_(ws) {
+        // A bounded read lets the reader notice stop() instead of sitting in read() for the connection's life; the
+        // connection itself stays open while idle (httplib pings it).
+        ws_.set_read_timeout(1);
+        reader_ = std::thread([this] { run(); });
+    }
+    ~WsInbox() {
+        stop_ = true;
+        if (reader_.joinable()) reader_.join();
+    }
+    // Waits up to timeout_s for the next message; false on timeout. closed() says whether the connection is gone.
+    bool pop(std::string &message, double timeout_s) {
+        std::unique_lock<std::mutex> lock(mu_);
+        if (!cv_.wait_for(lock, std::chrono::duration<double>(timeout_s), [&] { return !q_.empty() || closed_; }))
+            return false;
+        if (q_.empty()) return false;
+        message = std::move(q_.front());
+        q_.pop_front();
+        return true;
+    }
+    bool closed() {
+        std::lock_guard<std::mutex> lock(mu_);
+        return closed_ && q_.empty();
+    }
+
+private:
+    // An exception must not leave this thread (it would end the process): a read that throws ends the connection.
+    void run() {
+        try {
+            std::string message;
+            while (!stop_) {
+                const httplib::ws::ReadResult result = ws_.read(message);
+                if (result == httplib::ws::Timeout) continue;
+                if (result == httplib::ws::Fail) break;
+                // A binary message is not a Responses message: kept as is, the JSON parse refuses it.
+                std::lock_guard<std::mutex> lock(mu_);
+                q_.push_back(std::move(message));
+                cv_.notify_all();
+            }
+        } catch (const std::exception &e) {
+            slog(LogLevel::Error, "WebSocket read failed: %s - closing the connection", e.what());
+        } catch (...) {
+            slog(LogLevel::Error, "WebSocket read failed with a non-standard exception - closing the connection");
+        }
+        std::lock_guard<std::mutex> lock(mu_);
+        closed_ = true;
+        cv_.notify_all();
+    }
+    httplib::ws::WebSocket &ws_;
+    std::thread reader_;
+    std::atomic<bool> stop_{false};
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<std::string> q_;
+    bool closed_ = false;
+};
+
+// A message's `type`, or "" when it isn't a JSON object with a string type.
+std::string message_type(const json::Value &m) {
+    const json::Value *t = m.is_object() ? m.find("type") : nullptr;
+    return t && t->is_string() ? t->as_string("type") : std::string();
+}
+
+}  // namespace
+
+void HttpServer::serve_responses(const httplib::Request &upgrade, httplib::ws::WebSocket &ws) {
+    // The conversations this connection can continue, newest last: a client chains from its newest response, so a
+    // few are enough. Freed with the connection: after a reconnect or a restart the client gets
+    // previous_response_not_found and sends the conversation whole.
+    struct StoredConversation {
+        std::string response_id, settings_key;
+        ResponsesConversation conversation;  // the prompt and the response, closed with <|im_end|>
+    };
+    constexpr size_t kConversationsKept = 4;
+    std::deque<StoredConversation> conversations;
+    const int32_t im_end = tok_.id_of("<|im_end|>"), end_of_text = tok_.id_of("<|endoftext|>");
+    const auto send = [&ws](const std::string &text) { return ws.send(text); };
+    const ResponsesStream::Send send_event = [&ws](const std::string &, const std::string &text) {
+        return ws.send(text);
+    };
+    const auto refuse = [&](int64_t id, const ApiError &e) {
+        log_error(id, upgrade, e.status, e.what());
+        const std::string code = e.type == "previous_response_not_found" ? e.type
+                                 : e.status >= 500                      ? std::string("server_error")
+                                                                        : std::string("invalid_request_error");
+        send(responses_error_event(e.status, code, e.what(), e.param));
+    };
+
+    WsInbox inbox(ws);
+    std::string text;
+    while (!stopping_) {
+        if (!inbox.pop(text, 0.5)) {
+            if (inbox.closed()) return;
+            continue;
+        }
+        const int64_t id = ++next_id_;
+        std::shared_ptr<QueueSink> sink;  // set once the engine has the request
+        try {
+            json::Value message;
+            try {
+                message = json::Value::parse(text);
+            } catch (const Error &e) {
+                throw ApiError(400, std::string("WebSocket message: ") + e.what());
+            }
+            if (message_type(message) == "response.cancel") continue;  // nothing running: nothing to cancel
+            const ResponsesCreate create = parse_responses_create(message);
+            const StoredConversation *continued = nullptr;
+            if (!create.previous_response_id.empty()) {
+                for (const StoredConversation &c : conversations)
+                    if (c.response_id == create.previous_response_id) continued = &c;
+                const auto not_found = [&](const std::string &why) {
+                    return ApiError(400, "previous_response_id '" + create.previous_response_id + "' " + why +
+                                             " - send the conversation whole",
+                                    "previous_response_id", "previous_response_not_found");
+                };
+                if (!continued)
+                    throw not_found("is not known on this connection (it keeps only its last " +
+                                    std::to_string(kConversationsKept) + " responses)");
+                if (continued->settings_key != create.settings_key)
+                    throw not_found("was rendered under other instructions, tools or reasoning settings");
+            }
+            ChatRequest cr = parse_chat_request(create.chat_body, cfg_.defaults, /*vision_enabled=*/cfg_.vision != nullptr, cfg_.protocol);
+            cr.stream = true;  // events stream as they are generated, tool calls included
+            cr.model = create.model;
+            ResponsesConversation prompt;  // this request's prompt, kept with the response for the next step
+            PreparedChat prepared = prepare_chat(id, upgrade, cr, continued ? &continued->conversation : nullptr, &prompt);
+            prepared.gen.want_session_tokens = true;
+            // The stream the engine's session will start with: an image prompt's is its cache-key stream.
+            const std::vector<int32_t> fed_prompt =
+                prepared.gen.image_pos3.empty() ? prepared.gen.prompt : prepared.gen.cache_key;
+            const int64_t stored = continued ? (int64_t)continued->conversation.tokens.size() : 0;
+            prepared.gen.log_header.emplace_back(
+                "responses", continued ? cat("continues ", continued->response_id, " (", fmt_n(stored), " stored tokens + ",
+                                             fmt_n((int64_t)prompt.tokens.size() - stored), " new)")
+                                       : std::string("whole conversation (WebSocket)"));
+            sink = std::make_shared<QueueSink>();
+            try {
+                engine_.submit(std::move(prepared.gen), sink);
+            } catch (const std::exception &e) {
+                sink.reset();
+                throw ApiError(503, e.what(), "", "server_error");
+            }
+
+            const std::string response_id = random_id("resp_");
+            ResponsesStream stream(response_id, cfg_.model_id, create.previous_response_id, unix_now(), send_event);
+            bool connected = stream.start();
+            std::vector<std::string> call_ids;  // the response's tool calls, for the conversation kept below
+            QueueSink::Item item;
+            for (;;) {
+                // A connection runs one response at a time: response.cancel cancels it, anything else is refused.
+                std::string incoming;
+                while (inbox.pop(incoming, 0)) {
+                    json::Value incoming_message;
+                    try {
+                        incoming_message = json::Value::parse(incoming);
+                    } catch (const Error &) {
+                    }  // not JSON: refused below like any other message
+                    const std::string incoming_type = message_type(incoming_message);
+                    if (incoming_type == "response.cancel") sink->cancel();
+                    else if (connected)
+                        connected = send(responses_error_event(
+                            400, "invalid_request_error",
+                            "a response is already in progress on this connection - '" +
+                                (incoming_type.empty() ? std::string("(no type)") : incoming_type) + "' refused",
+                            "type"));
+                }
+                if (!connected || inbox.closed()) sink->cancel();
+                if (!sink->pop(item, 0.25)) continue;
+                if (item.kind == QueueSink::Item::Kind::Events) {
+                    for (const OutputEvent &e : item.events)
+                        if (e.kind == OutputEvent::Kind::ToolCall || e.kind == OutputEvent::Kind::ToolCallStart)
+                            call_ids.push_back(e.call.id);
+                    if (connected) connected = stream.on_events(item.events);
+                }
+                if (item.kind == QueueSink::Item::Kind::Done) break;
+            }
+            sink.reset();  // the engine is done with the request
+            const GenerationResult &result = item.result;
+            if (connected) stream.finish(result);
+            // Keep the conversation for the next step: the prompt as rendered (image pads not expanded), then the
+            // tokens the session fed after the prompt it was given, closed with <|im_end|> as the template closes an
+            // assistant turn (the end-of-turn token is in them only when a verify fed it).
+            const std::vector<int32_t> &session = result.session_tokens;
+            if (!session.empty()) {
+                STRIX_CHECK(session.size() >= fed_prompt.size() &&
+                                std::equal(fed_prompt.begin(), fed_prompt.end(), session.begin()),
+                            "serve_responses: request ", id, ": the session's ", session.size(), " tokens do not "
+                            "start with the ", fed_prompt.size(), " prompt tokens it was given");
+                StoredConversation c{response_id, create.settings_key, std::move(prompt)};
+                std::vector<int32_t> &tokens = c.conversation.tokens;
+                tokens.insert(tokens.end(), session.begin() + (std::ptrdiff_t)fed_prompt.size(), session.end());
+                if (tokens.back() == im_end || tokens.back() == end_of_text) tokens.pop_back();
+                tokens.push_back(im_end);
+                c.conversation.call_ids = std::move(call_ids);
+                conversations.push_back(std::move(c));
+                while (conversations.size() > kConversationsKept) conversations.pop_front();
+            }
+        } catch (const ApiError &e) {
+            refuse(id, e);
+        } catch (const std::exception &e) {
+            // Past the request checks (a failed send, a check in the event writer): the running response is
+            // cancelled and fails; the connection stays.
+            if (sink) sink->cancel();
+            refuse(id, ApiError(500, e.what(), "", "server_error"));
+        }
+        if (inbox.closed()) return;
+    }
 }
 
 void HttpServer::routes() {
     svr_->Post("/v1/chat/completions", [this](const httplib::Request &req, httplib::Response &res) {
         const int64_t id = ++next_id_;
         ChatRequest cr;
-        GenerationRequest gen;
-        bool thinking_skipped = false, thinking_defaulted_off = false;
-        bool clamped = false;
-        std::string format_row;  // the response_format row of the log block, if one was asked
-        std::string vision_note;  // the "vision" row of the log block, if the request carried images
+        PreparedChat p;
         try {
             json::Value body;
             try {
@@ -206,131 +623,8 @@ void HttpServer::routes() {
             } catch (const Error &e) {
                 throw ApiError(400, std::string("request body: ") + e.what());
             }
-            cr = parse_chat_request(body, cfg_.defaults, /*vision_enabled=*/cfg_.vision != nullptr);
-            gen.logit_bias = checked_logit_bias(cr.logit_bias, tok_.size());
-            // The server's thinking default (config `thinking`) for a request that doesn't say either way.
-            if (!cfg_.thinking_default && !cr.template_options.enable_thinking.has_value() && !thinking_requested(cr)) {
-                cr.template_options.enable_thinking = false;
-                thinking_defaulted_off = true;
-            }
-            // Structured output: the response format compiled (or found compiled) here, on the HTTP thread; a schema
-            // the compiler can't enforce is a 400 naming the keyword and where it is.
-            if (cr.response_format != ChatRequest::ResponseFormat::Text) {
-                const int64_t misses = grammars_.misses();
-                try {
-                    gen.grammar = cr.response_format == ChatRequest::ResponseFormat::JsonObject
-                                      ? grammars_.any_object()
-                                      : grammars_.schema(cr.response_schema, "response_format.json_schema.schema");
-                } catch (const Error &e) {
-                    // The check's own prefix (function, file:line, condition) goes to the log; the client gets the reason.
-                    const std::string full = e.what();
-                    const size_t at = full.find("failed: ");
-                    throw ApiError(400, at == std::string::npos ? full : full.substr(at + 8), "response_format");
-                }
-                format_row = std::string(cr.response_format == ChatRequest::ResponseFormat::JsonObject ? "json_object"
-                                                                                                        : "json_schema") +
-                             (cr.response_schema_name.empty() ? "" : " '" + cr.response_schema_name + "'") + " (grammar " +
-                             (grammars_.misses() > misses ? "compiled" : "cached") + ", " + fmt_n(grammars_.size()) +
-                             " cached)";
-            }
-            std::string prompt;
-            std::vector<std::pair<size_t, size_t>> plain_spans;  // what the request wrote: never control tokens
-            const bool vision = !cr.images.empty();  // image parts (parsed only when the server has a tower)
-            try {
-                prompt = render_chat(cr.messages, cr.tools.is_null() ? nullptr : &cr.tools, cr.template_options,
-                                     &plain_spans, vision);
-            } catch (const Error &e) {
-                throw ApiError(400, e.what(), "messages");
-            }
-            gen.prompt = tok_.encode(prompt, plain_spans);
-            // A user message last (not a tool result): the disk cache keeps this turn as a checkpoint.
-            if (cr.messages.is_array() && !cr.messages.as_array("messages").empty()) {
-                const json::Value &last = cr.messages.as_array("messages").back();
-                const json::Value *role = last.find("role"), *content = last.find("content");
-                const bool tool_results = content && content->is_string() &&
-                                          content->as_string("content").rfind("<tool_response>", 0) == 0;
-                gen.user_turn = role && role->is_string() && role->as_string("role") == "user" && !tool_results;
-                // One message, no tools: nothing a later turn extends - its cache entries stay in RAM only.
-                gen.one_shot = cr.messages.as_array("messages").size() == 1 &&
-                               (cr.tools.is_null() || (cr.tools.is_array() && cr.tools.as_array("tools").empty()));
-            }
-            gen.max_tokens = clamp_max_tokens(cr.max_tokens, (int64_t)gen.prompt.size(), engine_.capacity(), clamped);
-            // No room to think (max_tokens <= the answer room, no budget asked): render without the think block.
-            if (thinking_left_out(cr, gen.max_tokens)) {
-                cr.template_options.enable_thinking = false;
-                thinking_skipped = true;
-                try {
-                    prompt = render_chat(cr.messages, cr.tools.is_null() ? nullptr : &cr.tools, cr.template_options,
-                                         &plain_spans, vision);
-                } catch (const Error &e) {
-                    throw ApiError(400, e.what(), "messages");
-                }
-                gen.prompt = tok_.encode(prompt, plain_spans);
-                gen.max_tokens = clamp_max_tokens(cr.max_tokens, (int64_t)gen.prompt.size(), engine_.capacity(), clamped);
-            }
-            if (vision) {
-                // The image pipeline: decode + resize + pack on this thread for every image the server hasn't
-                // decoded before (a repeat takes its grid from vision_memo_ and keeps its bytes - the engine
-                // decodes it only if its prefill reaches the block), the template's single pad expanded to each
-                // image's merged rows, and the mRoPE walk + the cache-key stream.
-                // Every failure here is the client's image (a 400 naming what was expected).
-                if (cfg_.vision == nullptr)
-                    throw ApiError(400, "image parts need the server's vision tower (config vision)", "messages");
-                // The transient-RAM bound first, before any bytes decode (serve/vision_request.hpp
-                // PreprocessGate): all slots held is a server-load refusal (503, retryable), not the
-                // client's error. The slot releases when the vision block below unwinds.
-                vision::PreprocessGate::Slot preprocess_slot;
-                try {
-                    preprocess_slot = vision_gate_.acquire(cfg_.vision_preprocess_limit);
-                } catch (const Error &e) {
-                    log_error(id, req, 503, e.what());
-                    return send_error(res, 503, e.what(), "server_error", "messages");
-                }
-                try {
-                    std::vector<vision::ServedImage> images = vision::prepare_images(std::move(cr.images), *cfg_.vision,
-                                                                                      &vision_memo_);
-                    int64_t decoded = 0;
-                    for (const vision::ServedImage &im : images) decoded += !im.prefill.pixel_values.empty();
-                    std::vector<int64_t> counts;
-                    counts.reserve(images.size());
-                    for (const vision::ServedImage &im : images) counts.push_back(im.merged_tokens);
-                    const int64_t pre_tokens = (int64_t)gen.prompt.size();
-                    gen.prompt = vision::expand_image_pads(gen.prompt, cfg_.vision->image_token_id, counts);
-                    vision::VisionPromptPlan plan =
-                        vision::plan_vision_prompt(gen.prompt, images, cfg_.vision->cfg,
-                                                   cfg_.vision->image_token_id, engine_.backend().max_positions());
-                    gen.image_pos3 = std::move(plan.pos3);
-                    gen.cache_key = std::move(plan.cache_prompt);
-                    gen.prefill_images.clear();
-                    for (vision::ServedImage &im : images)
-                        gen.prefill_images.push_back(PrefillImage{std::move(im.prefill), im.row_start, im.rows});
-                    // An image block is forwarded whole in one forward (the session's forward limit is
-                    // the chunk size): a server configured with a tiny chunk cannot serve big images.
-                    const int64_t max_block = engine_.backend().max_chunk();
-                    for (const PrefillImage &im : gen.prefill_images)
-                        if (im.rows > max_block)
-                            throw ApiError(400,
-                                           cat("the image expands to ", im.rows, " rows, past this server's "
-                                               "forward chunk of ", max_block, " (config chunk) - it cannot "
-                                               "be forwarded in one piece"),
-                                           "messages");
-                    if (pre_tokens != gen.prompt.size())
-                        vision_note = std::to_string((long long)images.size()) +
-                                      (images.size() == 1 ? " image (" : " images (") +
-                                      std::to_string((long long)decoded) + " decoded, " +
-                                      std::to_string((long long)(images.size() - decoded)) + " known), " +
-                                      std::to_string((long long)plan.merged_rows_total) + " expanded rows (prompt " +
-                                      std::to_string((long long)pre_tokens) + " -> " +
-                                      std::to_string((long long)gen.prompt.size()) + " tokens, rope positions to " +
-                                      std::to_string((long long)plan.rope_positions_reached) + ")";
-                    gen.max_tokens = clamp_max_tokens(cr.max_tokens, (int64_t)gen.prompt.size(), engine_.capacity(),
-                                                      clamped);
-                } catch (const Error &e) {
-                    throw ApiError(400, e.what(), "messages");
-                } catch (const std::exception &e) {
-                    throw ApiError(400, e.what(), "messages");
-                }
-            }
+            cr = parse_chat_request(body, cfg_.defaults, /*vision_enabled=*/cfg_.vision != nullptr, cfg_.protocol);
+            p = prepare_chat(id, req, cr);
         } catch (const ApiError &e) {
             log_error(id, req, e.status, e.what());
             return send_error(res, e.status, e.what(), e.type, e.param);
@@ -338,40 +632,9 @@ void HttpServer::routes() {
             log_error(id, req, 500, e.what());
             return send_error(res, 500, e.what(), "server_error");
         }
-        {
-            const size_t msgs = cr.messages.is_array() ? cr.messages.as_array("messages").size() : 0;
-            const size_t tools = cr.tools.is_array() ? cr.tools.as_array("tools").size() : 0;
-            const bool thinking = !(cr.template_options.enable_thinking.has_value() && !*cr.template_options.enable_thinking);
-            gen.log_header = header_rows(req, cr.stream, cr.model);
-            gen.log_header.emplace_back("prompt", fmt_n((long long)gen.prompt.size()) + " tokens, " + fmt_n((long long)msgs) +
-                                                      (msgs == 1 ? " message, " : " messages, ") + fmt_n((long long)tools) +
-                                                      (tools == 1 ? " tool, thinking " : " tools, thinking ") +
-                                                      (thinking_skipped      ? "skipped (no room)"
-                                                       : thinking             ? "on"
-                                                       : thinking_defaulted_off ? "off (server default)"
-                                                                              : "off"));
-            gen.log_header.emplace_back("max_tokens", max_tokens_text(cr.max_tokens, gen.max_tokens));
-            gen.log_header.emplace_back("sampling", sampling_text(cr.sampling, cr.seeded, cr.sampling_asked));
-            if (gen.logit_bias) gen.log_header.emplace_back("logit_bias", logit_bias_text(*gen.logit_bias));
-            if (!format_row.empty()) gen.log_header.emplace_back("format", format_row);
-            if (!vision_note.empty()) gen.log_header.emplace_back("vision", vision_note);
-        }
-        gen.id = id, gen.stream = cr.stream;
-        if (!cr.seeded) cr.sampling.seed = std::random_device{}();
-        gen.sampling = cr.sampling;
-        auto tools = std::make_shared<json::Value>(cr.tools);  // outlives the request inside the engine
-        gen.parser.thinking = !(cr.template_options.enable_thinking.has_value() && !*cr.template_options.enable_thinking);
-        gen.parser.tools = tools->is_null() ? nullptr : tools.get();
-        gen.parser.stop = cr.stop;
-        gen.parser.id_seed = std::random_device{}();
-        gen.parser.stream_calls = cr.stream;
-        gen.thinking_budget = thinking_budget_for(cr, gen.max_tokens);
-        if (cfg_.thinking_cap > 0 && !cr.thinking_budget.has_value() && gen.thinking_budget > cfg_.thinking_cap) {
-            gen.thinking_budget = cfg_.thinking_cap;
-            gen.thinking_budget_grace = cfg_.thinking_cap_grace;
-            gen.log_header.emplace_back("thinking", cat("capped to ", fmt_n(cfg_.thinking_cap), " tokens (the answer's "
-                                        "room was larger; +", fmt_n(cfg_.thinking_cap_grace), " grace to a sentence end)"));
-        }
+        GenerationRequest &gen = p.gen;
+        const bool clamped = p.clamped, thinking_skipped = p.thinking_skipped;
+        const std::shared_ptr<json::Value> tools = p.tools;
         auto sink = std::make_shared<QueueSink>();
         const bool thinking_on = !(cr.template_options.enable_thinking.has_value() && !*cr.template_options.enable_thinking);
         const ResponseMeta meta{random_id("chatcmpl-"), cfg_.model_id, unix_now(),
@@ -613,6 +876,140 @@ void HttpServer::routes() {
         });
     });
 
+    // The Responses API over WebSocket: each step sends only its new items after previous_response_id.
+    svr_->WebSocket("/v1/responses", [this](const httplib::Request &req, httplib::ws::WebSocket &ws) {
+        serve_responses(req, ws);
+    });
+
+
+    // The Responses API over plain HTTP: one request carrying the whole conversation. OpenCode sends it this way
+    // even when its provider speaks WebSocket, and falls back to it for the rest of a session when the WebSocket
+    // would not connect. previous_response_id is refused here: the stored conversations belong to a WebSocket
+    // connection. "stream": true answers with the same events the WebSocket route sends, as SSE (one event: <type>
+    // line and one data: <json> line per event); otherwise the finished response object is the body.
+    svr_->Post("/v1/responses", [this](const httplib::Request &req, httplib::Response &res) {
+        const int64_t id = ++next_id_;
+        bool stream = false;
+        PreparedChat p;
+        try {
+            json::Value body;
+            try {
+                body = json::Value::parse(req.body);
+            } catch (const Error &e) {
+                throw ApiError(400, std::string("request body: ") + e.what());
+            }
+            if (!body.is_object())
+                throw ApiError(400, std::string("the request body must be a JSON object, got ") +
+                                        json::type_name(body.type()));
+            if (const json::Value *stream_field = body.find("stream"); stream_field && !stream_field->is_null()) {
+                if (!stream_field->is_bool())
+                    throw ApiError(400, std::string("'stream' must be a boolean, got ") +
+                                            json::type_name(stream_field->type()), "stream");
+                stream = stream_field->as_bool("stream");
+            }
+            const ResponsesCreate create = parse_responses_request(body);
+            if (!create.previous_response_id.empty())
+                throw ApiError(400, "previous_response_id '" + create.previous_response_id + "' cannot be continued "
+                               "over HTTP: the stored conversations belong to a /v1/responses WebSocket connection - "
+                               "send the conversation whole", "previous_response_id");
+            ChatRequest cr = parse_chat_request(create.chat_body, cfg_.defaults, /*vision_enabled=*/cfg_.vision != nullptr, cfg_.protocol);
+            cr.stream = stream;
+            cr.model = create.model;
+            p = prepare_chat(id, req, cr);
+            p.gen.log_header.emplace_back("responses", "whole conversation (HTTP)");
+        } catch (const ApiError &e) {
+            log_error(id, req, e.status, e.what());
+            return send_error(res, e.status, e.what(), e.type, e.param);
+        } catch (const std::exception &e) {
+            log_error(id, req, 500, e.what());
+            return send_error(res, 500, e.what(), "server_error");
+        }
+        auto sink = std::make_shared<QueueSink>();
+        try {
+            engine_.submit(std::move(p.gen), sink);
+        } catch (const std::exception &e) {
+            log_error(id, req, 503, e.what());
+            return send_error(res, 503, e.what(), "server_error");
+        }
+        const std::string response_id = random_id("resp_");
+        const int64_t created_at = unix_now();
+
+        if (!stream) {
+            // The writer runs as it does for a stream; only its last event (response.completed, .incomplete or
+            // .failed) is kept, and the response object inside it becomes the body.
+            std::string last_event;
+            try {
+                ResponsesStream writer(response_id, cfg_.model_id, "", created_at,
+                                       [&last_event](const std::string &, const std::string &event_json) {
+                                           last_event = event_json;
+                                           return true;
+                                       });
+                writer.start();
+                QueueSink::Item item;
+                for (;;) {
+                    if (!sink->pop(item, 0.25)) {
+                        if (req.is_connection_closed()) sink->cancel();
+                        continue;
+                    }
+                    if (item.kind == QueueSink::Item::Kind::Events) writer.on_events(item.events);
+                    if (item.kind == QueueSink::Item::Kind::Done) break;
+                }
+                const GenerationResult &result = item.result;
+                if (result.finish_reason == "error")
+                    return send_error(res, engine_error_status(result), result.error, engine_error_type(result));
+                writer.finish(result);
+                const json::Value event = json::Value::parse(last_event);
+                const json::Value *response = event.find("response");
+                STRIX_CHECK(response && response->is_object(), "POST /v1/responses: request ", id,
+                            ": the last event carries no response object: ", last_event);
+                res.set_content(response->dump(), "application/json");
+            } catch (const std::exception &e) {
+                sink->cancel();  // the engine ends the request on its own; the sink outlives this handler
+                log_error(id, req, 500, e.what());
+                send_error(res, 500, e.what(), "server_error");
+            }
+            return;
+        }
+
+        res.set_header("Cache-Control", "no-cache");
+        res.set_chunked_content_provider("text/event-stream", [sink, id, response_id, created_at, model = cfg_.model_id,
+                                                              keepalive = cfg_.keepalive_s](size_t, httplib::DataSink &out) {
+            const auto frame = [&](const std::string &text) {
+                if (!out.write(text.data(), text.size())) {
+                    sink->cancel();
+                    return false;
+                }
+                return true;
+            };
+            try {
+                ResponsesStream writer(response_id, model, "", created_at,
+                                       [&](const std::string &type, const std::string &event_json) {
+                                           return frame("event: " + type + "\ndata: " + event_json + "\n\n");
+                                       });
+                if (!writer.start()) return false;
+                QueueSink::Item item;
+                for (;;) {
+                    if (!sink->pop(item, keepalive)) {
+                        if (!frame(": keep-alive\n\n")) return false;
+                        continue;
+                    }
+                    if (item.kind == QueueSink::Item::Kind::Events && !writer.on_events(item.events)) return false;
+                    if (item.kind == QueueSink::Item::Kind::Done) break;
+                }
+                if (!writer.finish(item.result)) return false;
+                out.done();
+                return true;
+            } catch (const std::exception &e) {
+                // Past the request checks (a check in the event writer): the response is cancelled and the
+                // connection closed, so the client does not read the stream as a complete response.
+                sink->cancel();
+                slog(LogLevel::Error, "Request %lld failed: POST /v1/responses: %s - the stream is closed",
+                     (long long)id, e.what());
+                return false;
+            }
+        });
+    });
+
     svr_->Get("/v1/models", [this](const httplib::Request &, httplib::Response &res) {
         json::Value m = json::Value::object();
         m.set("id", json::Value::string(cfg_.model_id));
@@ -805,9 +1202,11 @@ void HttpServer::routes() {
                (double)bs.ngram_rows_requested);
         metric("strix_ngram_rows_unique_total", "counter", "Distinct PLE n-gram rows per gather, summed.",
                (double)bs.ngram_rows_unique);
-        metric("strix_ngram_rows_cached_total", "counter", "Distinct rows served from the row cache.",
+        metric("strix_ngram_rows_cached_total", "counter",
+               "Distinct rows served from the row cache (or the resident in-RAM table).",
                (double)bs.ngram_rows_cached);
-        metric("strix_ngram_rows_read_total", "counter", "Distinct rows read from the table file (SSD / page cache).",
+        metric("strix_ngram_rows_read_total", "counter",
+               "Distinct rows read from the table file (SSD / page cache; 0 when the table is resident).",
                (double)bs.ngram_rows_read);
         metric("strix_ngram_rows_prefetched_total", "counter",
                "Rows read from the table file into the row cache ahead of their gather (gathers count them as cached).",

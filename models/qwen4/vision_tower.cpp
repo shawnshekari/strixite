@@ -1,4 +1,4 @@
-#include "runtime/vision_tower.hpp"
+#include "models/qwen4/vision_tower.hpp"
 
 #include "common/bf16.hpp"
 #include "common/check.hpp"

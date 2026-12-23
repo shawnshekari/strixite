@@ -1,6 +1,7 @@
 #include "formats/strixw.hpp"
 
 #include "common/check.hpp"
+#include "formats/f8.hpp"  // kF8Group
 #include "formats/q4.hpp"
 
 #include <fcntl.h>
@@ -103,6 +104,7 @@ const char *strixw_encoding_name(StrixwEncoding e) {
     case StrixwEncoding::Q8ChunkMajor: return "q8-chunk-major";
     case StrixwEncoding::Q6RowMajor: return "q6";
     case StrixwEncoding::Q5RowMajor: return "q5";
+    case StrixwEncoding::F8RowMajor: return "f8";
     }
     return "unknown";
 }
@@ -176,6 +178,15 @@ std::vector<StrixwComponent> strixw_components(const StrixwTensor &t) {
                     strixw_encoding_name(t.encoding), " with K = ", K, ", group size ", G,
                     " (must be 32/64/128 and divide K; K a multiple of 128)");
         return {comp(StrixwRole::Q, N * (K / 2 + K / 8)), comp(StrixwRole::Scale, N * (K / G) * 2),
+                comp(StrixwRole::Min, N * (K / G) * 2)};
+    }
+    case StrixwEncoding::F8RowMajor: {  // formats/f8.hpp: Q8's components; the group is the checkpoint's 128
+        STRIX_CHECK(t.shape.size() == 2, "strixw tensor '", t.name, "': ", strixw_encoding_name(t.encoding),
+                    " needs shape [N, K], got ", shape_str(t.shape));
+        const int64_t N = t.shape[0], K = t.shape[1], G = t.group_size;
+        STRIX_CHECK(G == kF8Group && K % G == 0, "strixw tensor '", t.name, "': ", strixw_encoding_name(t.encoding),
+                    " with K = ", K, ", group size ", G, " (must be ", kF8Group, " and divide K)");
+        return {comp(StrixwRole::Q, N * K), comp(StrixwRole::Scale, N * (K / G) * 2),
                 comp(StrixwRole::Min, N * (K / G) * 2)};
     }
     case StrixwEncoding::BF16:

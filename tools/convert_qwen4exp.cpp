@@ -14,7 +14,7 @@
 //   --layers ...  convert only these decoder layers (a partial file, marked complete=no)
 
 #include "common/args.hpp"
-#include "formats/convert_qwen4exp.hpp"
+#include "models/qwen4/convert_qwen4exp.hpp"
 #include "serve/json.hpp"
 
 #include <cstdio>

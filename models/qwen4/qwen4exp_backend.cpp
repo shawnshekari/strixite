@@ -1,9 +1,9 @@
-#include "serve/qwen4exp_backend.hpp"
+#include "models/qwen4/qwen4exp_backend.hpp"
 
 #include "common/check.hpp"
 #include "common/log.hpp"
 #include "formats/strixw.hpp"
-#include "runtime/ngram_table.hpp"
+#include "models/qwen4/ngram_table.hpp"
 
 #include <algorithm>
 #include <climits>
@@ -256,7 +256,9 @@ std::string Qwen4ExpBackend::describe() const {
            (has_mtp() ? ", mtp (draft vocabulary " + std::to_string(session_->mtp_vocab()) + ")" : "") +
            (model_.has_vision() ? ", vision tower on" : "") + [&] {
                const NgramTableRows *t = ngram_table();
-               return t ? ", n-gram row cache " + std::to_string(t->cache_rows()) + " rows" : std::string();
+               if (!t) return std::string();
+               return t->resident() ? ", n-gram table resident in RAM (" + std::to_string(t->file().info().rows) + " rows)"
+                                    : ", n-gram row cache " + std::to_string(t->cache_rows()) + " rows";
            }();
 }
 
@@ -302,26 +304,32 @@ LogitRows Qwen4ExpBackend::rows_of(const std::vector<int32_t> &ids, int64_t n_lo
     return candidate_rows(n_logits);
 }
 
-LogitRows Qwen4ExpBackend::forward_image_prefill(const std::vector<int32_t> &ids, const PrefillImage &image,
+LogitRows Qwen4ExpBackend::forward_image_prefill(int seq, const std::vector<int32_t> &ids, const PrefillImage &image,
                                                  const std::vector<int64_t> &pos3, int64_t n_logits, bool cands,
                                                  int64_t n_valid, const LogitMasks *masks) {
+    check_seq(seq, "forward_image_prefill");
     STRIX_CHECK(model_.has_vision(), "Qwen4ExpBackend::forward_image_prefill: the model was loaded without "
                 "a vision.strixw - image prompts are refused (config vision)");
     if (masks != nullptr)
         masks->check(n_logits, logits_row(), "Qwen4ExpBackend::forward_image_prefill");
     STRIX_CHECK(!image.prefill.pixel_values.empty(), "Qwen4ExpBackend::forward_image_prefill: the image block at row ",
                 image.row_start, " has no pixel_values - the engine decodes a known image before its forward");
-    session_->set_positions(pos3);  // the walk's triples for exactly this forward's rows (Phase A checks)
+    session_->set_positions(pos3, seq);  // the walk's triples for exactly this forward's rows (Phase A checks)
     ImageInput in;
     in.pixel_values = image.prefill.pixel_values;  // one copy per image forward (the block runs once)
     in.grid_t = image.prefill.grid_t, in.grid_h = image.prefill.grid_h, in.grid_w = image.prefill.grid_w;
+    // Seq 0 keeps the one-seq call it always used; another seq runs the same forward as a one-run batch.
+    std::vector<Qwen4ExpSession::BatchRun> run{{seq, ids, n_logits}};
+    const auto forward = [&] {
+        return seq == 0 ? session_->forward(ids, n_logits, &in) : session_->forward_batch(run, &in);
+    };
     if (!cands || n_logits == 0) {
-        LogitRows l = LogitRows::from_full(session_->forward(ids, n_logits, &in), logits_row());
+        LogitRows l = LogitRows::from_full(forward(), logits_row());
         if (masks != nullptr) apply_masks(l, *masks);
         return l;
     }
     want_candidates(n_valid, masks, n_logits);
-    session_->forward(ids, n_logits, &in);
+    forward();
     return candidate_rows(n_logits);
 }
 

@@ -18,6 +18,7 @@
 #include "kernels/norm.hpp"  // Act
 #include "runtime/q4_device.hpp"
 #include "runtime/q5_device.hpp"
+#include "runtime/q8_device.hpp"
 
 #include "common/hip_runtime.hpp"
 
@@ -98,6 +99,20 @@ void linear_q5_experts_gather_grouped_swiglu(const void *x, const Q5DeviceView &
                                              size_t ws_bytes, int64_t M, int64_t A, void *h, Act act, MoeMath math,
                                              hipStream_t stream, bool h_f16 = false);
 void linear_q5_experts_combine_grouped(const void *h, const Q5DeviceView &w, int64_t E, const int32_t *ids,
+                                       const float *coef, const void *ws, size_t ws_bytes, float *partial, int64_t M,
+                                       int64_t A, void *y, Act act, MoeMath math, hipStream_t stream,
+                                       const MoeSharedAdd *shared = nullptr, bool h_f16 = false);
+
+// The same with Q8 experts (formats/q8.hpp rows: one byte a code, K % 128 == 0) - one kernel template with the Q4 ones.
+// No narrow F16 form: MoeMath::WmmaF16 runs the wide kernels at every M (bit-identical math), and WmmaF16Narrow is
+// refused.
+void linear_q8_experts_gather_grouped(const void *x, const Q8DeviceView &w, int64_t E, const void *ws,
+                                      size_t ws_bytes, int64_t M, int64_t A, void *y, Act act, MoeMath math,
+                                      hipStream_t stream);
+void linear_q8_experts_gather_grouped_swiglu(const void *x, const Q8DeviceView &w, int64_t E, const void *ws,
+                                             size_t ws_bytes, int64_t M, int64_t A, void *h, Act act, MoeMath math,
+                                             hipStream_t stream, bool h_f16 = false);
+void linear_q8_experts_combine_grouped(const void *h, const Q8DeviceView &w, int64_t E, const int32_t *ids,
                                        const float *coef, const void *ws, size_t ws_bytes, float *partial, int64_t M,
                                        int64_t A, void *y, Act act, MoeMath math, hipStream_t stream,
                                        const MoeSharedAdd *shared = nullptr, bool h_f16 = false);

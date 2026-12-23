@@ -43,7 +43,7 @@ tag="strixite:$ref"
 podman build --build-arg THEROCK="$name" --label org.opencontainers.image.revision="$commit" \
     --label org.opencontainers.image.version="$ref" --label org.opencontainers.image.source=https://github.com/shawnshekari/strixite \
     --label org.opencontainers.image.title=strixite --label org.opencontainers.image.licenses=AGPL-3.0-only \
-    --label org.opencontainers.image.description="strixite: Qwen3.8-Flash-Next inference on AMD Strix Halo (gfx1151)" \
+    --label org.opencontainers.image.description="strixite: Qwen4-35B-A3B inference on AMD Strix Halo (gfx1151)" \
     --label org.opencontainers.image.url=https://github.com/shawnshekari/strixite --label org.opencontainers.image.vendor= \
     --label name=strixite --label license=AGPL-3.0-only --label vendor= --label version="$ref" \
     --label org.opencontainers.image.name=strixite --label org.opencontainers.image.license=AGPL-3.0-only \

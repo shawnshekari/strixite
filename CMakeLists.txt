@@ -147,19 +147,30 @@ add_library(strix_formats STATIC
     formats/q5.cpp
     formats/q6.cpp
     formats/q8.cpp
-    formats/merge_plan.cpp
-    formats/strixw.cpp
-    formats/ngram_table.cpp
-    formats/convert_qwen4exp.cpp)
+    formats/f8.cpp
+    formats/strixw.cpp)
 target_include_directories(strix_formats PUBLIC "${CMAKE_SOURCE_DIR}")
 target_link_libraries(strix_formats PUBLIC Threads::Threads)
 
+# The qwen4 family module's host-only parts (models/qwen4/): the dims reader, the converter, its merge plan, the
+# n-gram table file format and the n-gram hash. No HIP, so the converters build without the GPU runtime.
+# JSON (serve/json.cpp is self-contained): its own library so host-only module code can read config.json.
+add_library(strix_json STATIC serve/json.cpp)
+target_include_directories(strix_json PUBLIC "${CMAKE_SOURCE_DIR}")
+
+add_library(strix_qwen4_formats STATIC
+    models/qwen4/qwen4_dims.cpp
+    models/qwen4/merge_plan.cpp
+    models/qwen4/ngram_table_file.cpp
+    models/qwen4/convert_qwen4exp.cpp
+    models/qwen4/ple_hash.cpp)
+target_link_libraries(strix_qwen4_formats PUBLIC strix_formats strix_json)
+
 add_executable(convert_qwen4exp tools/convert_qwen4exp.cpp)
-target_sources(convert_qwen4exp PRIVATE serve/json.cpp)  # --vision: config.json's vision_config (json.cpp is self-contained)
-target_link_libraries(convert_qwen4exp PRIVATE strix_formats)
+target_link_libraries(convert_qwen4exp PRIVATE strix_qwen4_formats)
 
 add_executable(convert_ngram_table tools/convert_ngram_table.cpp)
-target_link_libraries(convert_ngram_table PRIVATE strix_formats)
+target_link_libraries(convert_ngram_table PRIVATE strix_qwen4_formats)
 
 add_executable(inspect_strixw tools/inspect_strixw.cpp)
 target_link_libraries(inspect_strixw PRIVATE strix_formats)
@@ -167,8 +178,7 @@ target_link_libraries(inspect_strixw PRIVATE strix_formats)
 
 
 add_library(strix_runtime STATIC
-    runtime/weight_loader.cpp
-    runtime/ple_hash.cpp)
+    runtime/weight_loader.cpp)
 target_include_directories(strix_runtime PUBLIC "${CMAKE_SOURCE_DIR}")
 target_link_libraries(strix_runtime PUBLIC strix_formats strix_rocm Threads::Threads)
 
@@ -185,9 +195,23 @@ strix_hip_sources(strix_kernels kernels/norm.hip kernels/embedding.hip kernels/l
 target_include_directories(strix_kernels PUBLIC "${CMAKE_SOURCE_DIR}")
 target_link_libraries(strix_kernels PUBLIC strix_rocm strix_formats)
 
-add_library(strix_model STATIC runtime/qwen3_5.cpp runtime/qwen4exp.cpp runtime/vision_tower.cpp
-    runtime/strixw_loader.cpp runtime/ngram_rows.cpp runtime/ngram_table.cpp)
-target_link_libraries(strix_model PUBLIC strix_kernels strix_formats strix_runtime)
+# The weights-file loader (core) and the model modules. A module is one directory under models/ (models/README.md);
+# nothing in common/, formats/, kernels/, runtime/ or serve/ includes a module's headers.
+add_library(strix_loader STATIC runtime/strixw_loader.cpp)
+target_link_libraries(strix_loader PUBLIC strix_kernels strix_formats strix_runtime)
+
+# The qwen4 family module's GPU parts (models/qwen4/): the forward passes, the vision tower and the n-gram row
+# access. Qwen4-35B-A3B (qwen4_moe, the served model - its dims are config-driven, the port) and Qwen3.8-Flash-Next
+# (qwen4_exp) are the same module.
+add_library(strix_model STATIC
+    models/qwen4/qwen4exp.cpp models/qwen4/vision_tower.cpp
+    models/qwen4/ngram_rows.cpp models/qwen4/ngram_table.cpp)
+target_link_libraries(strix_model PUBLIC strix_loader strix_qwen4_formats)
+
+# The Qwen3.5-0.8B module (models/qwen3_5/, the bring-up model).
+add_library(strix_model_qwen3_5 STATIC models/qwen3_5/qwen3_5.cpp)
+target_link_libraries(strix_model_qwen3_5 PUBLIC strix_loader strix_formats)
+
 # ROCTX ranges (common/trace.hpp) for profiler timelines - off in every shipping build.
 option(STRIX_ROCTX "Compile in ROCTX ranges (forward / layer / sublayer) for rocprofv3 --marker-trace" OFF)
 if(STRIX_ROCTX)
@@ -199,7 +223,6 @@ endif()
 
 # Serving: host-only pieces - JSON, tokenizer, chat template, ...
 add_library(strix_serve STATIC
-    serve/json.cpp
     serve/grammar.cpp
     serve/json_schema.cpp
     serve/token_mask.cpp
@@ -208,6 +231,7 @@ add_library(strix_serve STATIC
     serve/unicode.cpp
     serve/tokenizer.cpp
     serve/chat_template.cpp
+    serve/chat_qwen4.cpp
     serve/sampler.cpp
     serve/output_parser.cpp
     serve/engine.cpp
@@ -215,8 +239,10 @@ add_library(strix_serve STATIC
     serve/think_nudge.cpp
     serve/server_config.cpp
     serve/openai.cpp
+    serve/responses.cpp
     serve/http_server.cpp
     serve/memory_plan.cpp
+    serve/model_files.cpp
     serve/prompt_cache.cpp
     serve/resume_loss.cpp
     serve/capture.cpp
@@ -226,7 +252,11 @@ add_library(strix_serve STATIC
 target_include_directories(strix_serve PUBLIC "${CMAKE_SOURCE_DIR}")
 target_include_directories(strix_serve SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/third_party/cpp-httplib"
                                              "${CMAKE_SOURCE_DIR}/third_party/stb")
-target_link_libraries(strix_serve PUBLIC strix_formats Threads::Threads strix_stb_impl strix_webp)
+target_link_libraries(strix_serve PUBLIC strix_formats strix_json Threads::Threads strix_stb_impl strix_webp)
+# A WebSocket message on /v1/responses may carry a whole conversation (its first step, or a resend after
+# previous_response_not_found) - the same 64 MiB as an HTTP request body (ServerConfig::max_body_bytes), not
+# cpp-httplib's 16 MiB default (strixite #9: a 14.5 MB step with images). PUBLIC: every user of httplib.h must agree.
+target_compile_definitions(strix_serve PUBLIC CPPHTTPLIB_WEBSOCKET_MAX_PAYLOAD_LENGTH=67108864)
 
 # The vendored stb implementations, compiled once (third_party/stb/README.md). The test-only define
 # additionally compiles stb_image_write's (the tests' encode side; the engine never links it).
@@ -245,7 +275,7 @@ set_target_properties(strix_webp PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF POSIT
 target_compile_options(strix_webp PRIVATE -O2 -w)  # third-party code kept unmodified, warnings included
 
 # The server on the real model (HIP runtime via strix_model).
-add_library(strix_serve_model STATIC serve/qwen4exp_backend.cpp)
+add_library(strix_serve_model STATIC models/qwen4/qwen4exp_backend.cpp)
 target_link_libraries(strix_serve_model PUBLIC strix_serve strix_model)
 
 

@@ -1,7 +1,9 @@
-#include "formats/convert_qwen4exp.hpp"
+#include "models/qwen4/convert_qwen4exp.hpp"
 
 #include "common/check.hpp"
-#include "formats/merge_plan.hpp"
+#include "models/qwen4/merge_plan.hpp"
+#include "models/qwen4/qwen4_dims.hpp"
+#include "serve/json.hpp"
 #include "formats/q4.hpp"
 #include "formats/q5.hpp"
 #include "formats/q6.hpp"
@@ -22,7 +24,9 @@
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <future>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
@@ -284,8 +288,8 @@ private:
 // ---------------------------------------------------------------- layout
 
 // Per-class weight formats by class name, so a measured variant converts as written: "default=q4g64,gdn_in=q8g64,...". Plus mtp_fc (the MTP head's two input projections).
-// Only formats a kernel can run are accepted: Q4 everywhere; Q8 for the dense classes linear_q8 covers and the
-// HC mixes (hc_mix_down / hc_mix_up have Q8 overloads) - not the routed experts (Q4-only gather/combine).
+// Only formats a kernel can run are accepted: Q4 everywhere; Q8 for the dense classes linear_q8 covers, the HC mixes
+// (hc_mix_down / hc_mix_up have Q8 overloads) and the routed experts; Q5 for the dense projections and the experts.
 struct QFmt {
     int bits = 4;
     int64_t G = 64;
@@ -344,9 +348,9 @@ std::map<std::string, QFmt> parse_layout(const std::string &spec) {
         }
     }
     for (const char *c : {"exp_gu", "exp_down"})
-        STRIX_CHECK(by[c].bits == 4 || (by[c].bits == 5 && by[c].G >= 32), "convert --layout: ", c, "=", by[c].str(),
-                    " - the experts gather/combine kernels take Q4 or Q5; Q6 / Q8 are available for the dense classes ",
-                    "(Q8 also for the HC mixes)");
+        STRIX_CHECK(by[c].bits == 4 || (by[c].bits == 5 && by[c].G >= 32) || by[c].bits == 8, "convert --layout: ", c,
+                    "=", by[c].str(),
+                    " - the experts gather/combine kernels take Q4, Q5 or Q8; Q6 is available for the dense classes");
     for (const char *c : {"hc_down", "hc_up"})
         STRIX_CHECK(by[c].bits != 6 && by[c].bits != 5, "convert --layout: ", c, "=", by[c].str(),
                     " - no Q5 / Q6 kernel for the HC mixes yet (Q5 / Q6 are available for the dense projections: ",
@@ -982,6 +986,9 @@ ConvertResult convert_qwen4exp(const ConvertOptions &opt) {
     const int threads = opt.threads > 0 ? opt.threads : (int)std::max(1u, std::thread::hardware_concurrency());
     Log log(opt.console, t0);
     ConvertResult res;
+    // Checked here, so a model the module cannot run is refused before any work; stored in weights.strixw, where the
+    // model reads its sizes.
+    const std::string text_config = opt.tower_only ? "" : read_text_config(opt.src_dir + "/config.json");
     if (opt.tower_only) {
         STRIX_CHECK(opt.vision, "convert --tower-only: the tower file is exactly what --vision writes, "
                     "set both (or run the full conversion with --vision)");
@@ -1091,7 +1098,8 @@ ConvertResult convert_qwen4exp(const ConvertOptions &opt) {
         {"mtp", opt.mtp ? "yes" : "no"},
         {"mtp_source", mtp_source.empty() ? "checkpoint" : mtp_source},
         {"complete", complete ? "yes" : "no"},
-        {"format_note", "embedding BF16 (not layout A's int8); n-gram table not included (OPEN)"}};
+        {"format_note", "embedding BF16 (not layout A's int8); n-gram table not included (OPEN)"},
+        {"text_config", text_config}};
     StrixwWriter writer(partial, meta, outs);
     log.blank();
     log.rule("convert");

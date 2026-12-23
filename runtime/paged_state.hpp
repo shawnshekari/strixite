@@ -4,7 +4,7 @@
 //
 // A parked conversation's K/V is physical device pages, and the pages belong to the session's one VMM
 // reservation: the record that names them holds HIP allocation handles, so it lives in the runtime layer
-// (runtime/qwen4exp.hpp, `ParkedKv`). The prompt cache is host-only code (`strix_serve`: JSON, tokenizer,
+// (models/qwen4/qwen4exp.hpp, `ParkedKv`). The prompt cache is host-only code (`strix_serve`: JSON, tokenizer,
 // matching - built with no HIP on the compile line), and it is the thing that has to *hold* a parked
 // conversation while it waits to be resumed or evicted. So the cache holds this instead: everything about a
 // parked conversation that is not a handle.

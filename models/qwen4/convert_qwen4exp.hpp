@@ -1,7 +1,7 @@
 #pragma once
 
 // Offline converter: Qwen3.8-Flash-Next HF safetensors -> weights.strixw (formats/strixw.hpp; layout A by default).
-// Plans every output tensor from the checkpoint headers alone (merge groups from formats/merge_plan, the HC
+// Plans every output tensor from the checkpoint headers alone (merge groups from models/qwen4/merge_plan, the HC
 // fold, chunk-major W_up, the router in BF16, small tensors widened to F32), then streams the sources
 // (pread in ~256 MB chunks, the next chunk read while this one is quantized on all cores, page cache
 // dropped behind) and writes each tensor as soon as it's done. Verbose by design: the log explains each

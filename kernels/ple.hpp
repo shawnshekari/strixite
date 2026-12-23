@@ -1,6 +1,6 @@
 #pragma once
 
-// qwen4_exp PLE injection on the GPU, after the n-gram ids (runtime/ple_hash,
+// qwen4_exp PLE injection on the GPU, after the n-gram ids (models/qwen4/ple_hash,
 // host) have selected the table rows e [T, 2560] and the merged [W_key; W_val] projection has produced
 // kv [T, ld]: key at columns [0, H*d), value at [H*d, H*d + d). Two launches:
 //

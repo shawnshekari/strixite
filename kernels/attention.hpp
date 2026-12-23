@@ -4,7 +4,7 @@
 // (the model's full-attention mixer), decode-oriented.
 //
 // Per layer and step, with the merged q|k|v projection output qkv [T, ...]
-// (formats/merge_plan; q heads are [query D | gate D]):
+// (models/qwen4/merge_plan; q heads are [query D | gate D]):
 //   1. qk_norm_rope on q (in place) and on k (written into the K cache at
 //      rows pos0..pos0+T-1); v copied into the V cache (a strided copy).
 //   2. attention: softmax(q K^T * scale) V over keys 0..pos0+t for token t

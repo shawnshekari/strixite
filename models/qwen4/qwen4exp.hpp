@@ -1,17 +1,17 @@
 #pragma once
 
-// Qwen3.8-Flash-Next (qwen4exp) text model on the GPU: embedding into 4
-// residual streams, 48 decoder layers (36 GDN + 12 full attention with the QSA indexer; PLE at the layer that
-// has it), each sublayer fed by a hyper-connection mix and written back by an injection, MoE MLP (top-10 of
-// 512 + the gated shared expert), the final mix, the untied LM head.
+// The qwen4 family's text model on the GPU (Qwen4-35B-A3B: 40 layers, 256 experts; Qwen3.8-Flash-Next: 48 layers,
+// 512 experts): embedding into 4 residual streams, the decoder layers (three GDN to one full attention with the QSA
+// indexer; PLE at the layer that has it), each sublayer fed by a hyper-connection mix and written back by an
+// injection, MoE MLP (the top experts + the gated shared expert), the final mix, the untied LM head.
 //
 // Weights come from the converter's weights.strixw (formats/strixw), loaded once into device memory
 // (runtime/strixw_loader), every tensor already in its kernel's layout. The dense projections (GDN in/out,
 // attention q|k|v|idx and o, PLE key|value, LM head, a separate shared expert) run as Q4 or Q8, whichever the
-// layout gave each tensor, and so do the HC mixes; the routed experts are Q4 (their kernels are Q4-only, so the
-// converter refuses anything else). The shared expert is expert #512 of the stack when it has the routed experts' format,
+// layout gave each tensor, and so do the HC mixes; the routed experts are Q4, Q5 or Q8 (the expert kernels' code
+// formats; the converter refuses anything else). The shared expert is the last expert of the stack when it has the routed experts' format,
 // else its own dense projections (meta shared_expert = "separate") with its sigmoid gate applied after. The PLE
-// n-gram rows come from the converted table file on SSD, read on demand (runtime/ngram_table), or - for
+// n-gram rows come from the converted table file on SSD, read on demand (models/qwen4/ngram_table), or - for
 // tests and interim use, when handed the checkpoint directory - straight from the HF checkpoint's shards.
 //
 // QSA: while every query of a call sees at most dense_key_limit() keys the indexer would keep them all, so dense
@@ -29,15 +29,16 @@
 #include "kernels/gdn.hpp"        // DrPrecision
 #include "kernels/norm.hpp"  // Act
 #include "runtime/device_buffer.hpp"
-#include "runtime/ngram_rows.hpp"
+#include "models/qwen4/ngram_rows.hpp"
 #include "runtime/paged_buffer.hpp"
 #include "runtime/paged_state.hpp"  // PagedState: the host-only view of a parked conversation
-#include "runtime/ngram_table.hpp"
-#include "runtime/ple_hash.hpp"
+#include "models/qwen4/ngram_table.hpp"
+#include "models/qwen4/ple_hash.hpp"
 #include "runtime/q4_device.hpp"
 #include "runtime/qweight.hpp"
 #include "runtime/strixw_loader.hpp"
-#include "runtime/vision_tower.hpp"
+#include "models/qwen4/vision_tower.hpp"
+#include "models/qwen4/qwen4_dims.hpp"
 
 #include <array>
 #include <atomic>
@@ -54,31 +55,6 @@
 #include <vector>
 
 namespace strix {
-
-// Fixed by the architecture (config.json, checked against the tensor shapes at load).
-struct Qwen4ExpDims {
-    int64_t d = 2560, H = 4, r = 320, vocab = 248320, layers = 0;
-    std::vector<bool> is_attention;  // per layer
-    int64_t ple_layer = -1;
-    // GDN: 16 key heads, 48 value heads of 128.
-    int64_t gk = 16, gv = 48, conv_c = 10240, gz = 6144, gstride = 16480;
-    // Full attention: 24 query heads [query 256 | gate 256], 2 KV heads, RoPE on 64 dims; the QSA indexer's
-    // 4 query heads + 1 key of 128 follow q|k|v in the merged projection.
-    int64_t hq = 24, hkv = 2, hd = 256, rot = 64, idx_h = 4, idx_d = 128, astride = 13952, idx_col = 13312;
-    int64_t qsa_budget = 2048;
-    // MoE: 512 experts + the shared one as #512, intermediate 640, top 10 (+ the shared slot).
-    int64_t experts = 512, inter = 640, top_k = 10;
-    // PLE: key|value projection [4d + d, 2560], conv 4 taps x dilation 3.
-    int64_t ple_e = 2560, ple_ld = 12800, ple_taps = 4, ple_dil = 3;
-    float eps = 1e-6f, rope_theta = 1e7f;
-    // Positions: the checkpoint is trained for 262,144 (config max_position_embeddings, rope_type default). YaRN
-    // (kernels/rope.hpp rope_yarn) stretches that by yarn_factor (1 = plain RoPE, as trained); rope_scale is its
-    // attention factor on cos/sin (1 without YaRN). Set by Qwen4ExpModel from its yarn_factor argument.
-    int64_t trained_positions = 262144;
-    float yarn_factor = 1.0f, rope_scale = 1.0f;
-    int64_t max_positions() const { return (int64_t)((double)trained_positions * (double)yarn_factor); }
-    int64_t dense_key_limit() const { return qsa_budget + 3; }  // up to here the indexer keeps every key
-};
 
 // config.json image_token_id: the placeholder whose expanded copies mark the rows where the vision
 // tower's merged rows replace the token embeddings (the id is in the vocabulary, below vocab).
@@ -99,10 +75,15 @@ public:
     // behind, empty (the default, the served config) = no tower - nothing loaded, Qwen4ExpSession::forward's
     // image overload refuses. Its source_fingerprint must match the text weights' (the same side-file rule the
     // n-gram table follows), so both come from the same checkpoint.
+    // ngram_resident: keep the whole n-gram table in one immutable RAM arena instead of reading rows from SSD on
+    // demand (ngram-resident = on). Only a table file can be resident; ngram_cache_rows is then unused (the server
+    // passes 0, and a non-zero value here is refused). The arena is allocated during the load, so the startup
+    // memory plan sees it in MemAvailable like any allocation made before it runs.
+    // config_path: the checkpoint's config.json, for weights without text_config metadata (qwen4exp_dims_from_file).
     Qwen4ExpModel(const std::string &weights, const std::string &ngram, kernels::Act act,
                   bool allow_truncated = false, int64_t ngram_cache_rows = NgramTableRows::kDefaultCacheRows,
-                  float yarn_factor = 1.0f, WeightPlacement placement = WeightPlacement::Device,
-                  const std::string &vision = "");
+                  bool ngram_resident = false, float yarn_factor = 1.0f, WeightPlacement placement = WeightPlacement::Device,
+                  const std::string &vision = "", const std::string &config_path = "");
     const Qwen4ExpDims &dims() const { return dims_; }
     kernels::Act act() const { return act_; }
     const StrixwDevice &weights() const { return *w_; }
@@ -127,7 +108,7 @@ public:
         QWeightView qkv, o_proj;
         const float *q_norm = nullptr, *k_norm = nullptr, *idx_q_norm = nullptr, *idx_k_norm = nullptr;
         // MoE: the routed experts stacked (+ the shared one as #512 unless separate).
-        QWeightView gate_up, down;  // routed experts stacked [E*N, K]: Q4 or Q5 (the expert kernels')
+        QWeightView gate_up, down;  // routed experts stacked [E*N, K]: Q4, Q5 or Q8 (the expert kernels')
         QWeightView shared_gate_up, shared_down;  // shared_separate() only
         const uint16_t *router = nullptr;  // BF16 [513, d]
         // PLE (ple_layer only)
@@ -403,10 +384,14 @@ struct ParkedKv {
     bool live() const { return reservation != nullptr; }
 };
 
-// The model's dimensions from a strixw file's header + index alone (no weights loaded): the layer count and the
-// attention / GDN kind pattern read off the tensors, the rest the qwen4exp family's fixed dims. The model's
-// loader uses it; so does the hand-off check, which needs the real layout without uploading 68 GB.
-Qwen4ExpDims qwen4exp_dims_from_file(const StrixwFile &f);
+// The model's dimensions from a strixw file's header + index alone (no weights loaded): the sizes from the
+// text_config metadata the converter recorded (models/qwen4/qwen4_dims.hpp), checked against the kernels' fixed
+// sizes; the layer count is the decoder layers the file holds (fewer than the config's for a --layers conversion),
+// each of the config's kind. config_path: the checkpoint's config.json, read only when the file has no text_config
+// metadata (files converted before the converter recorded it, the published Qwen3.8-Flash-Next weights among them);
+// empty = such a file is refused. The model's loader uses it; so does the hand-off check, which needs the real layout
+// without uploading the weights.
+Qwen4ExpDims qwen4exp_dims_from_file(const StrixwFile &f, const std::string &config_path = "");
 
 // The routed experts per layer, from layer 0's gate|up stack ([slots x 2*inter, d]; slots = the routed experts, plus
 // the shared one as the last slot unless shared_separate). Qwen4ExpDims::experts (512) is only the default: a
@@ -635,8 +620,9 @@ public:
     // sequence indices). Empty (the default of every text-only call) = today's scalar pos() + t path. The rows
     // must start exactly at pos() (a partial image row is never a forward's row 0) and every section value must
     // be a position the model can represent. set_positions before forward / forward_verify consumes it; before
-    // any of the other calls that touch position (forward_mtp, save, import_state) it is refused.
-    void set_positions(std::vector<int64_t> pos3);
+    // any of the other calls that touch position (forward_mtp, save, import_state) it is refused. seq: the slot
+    // whose next forward the rows are (each slot keeps its own position state; an image forward runs on any slot).
+    void set_positions(std::vector<int64_t> pos3, int seq = 0);
     int64_t rope_delta() const { return st().rope_delta; }  // rows after the last image: rope angle at seq + delta
     // Whether slot seq's runs may share a multi-run forward (forward_batch with > 1 runs: scalar positions only).
     // False once its conversation holds image rows - set by the image forward or restored from a saved state with
@@ -808,7 +794,7 @@ public:
     // when the batch's total rows and the run's own fall on the same side of 1, kGroupedMinTokens and
     // kWmmaMinTokens, otherwise they differ by rounding (tests: forward_qwen4exp_batch_*). Refused while any
     // verify awaits resolution; with more than one run: no image rows, scalar positions only (the one-sequence
-    // vision / mRoPE path keeps its own code - and an image forward runs on seq 0, set_positions' only slot).
+    // vision / mRoPE path keeps its own code; an image forward runs alone, on any seq).
     std::vector<float> forward_batch(std::vector<BatchRun> &runs, const ImageInput *image = nullptr,
                                      const Qwen4ExpProbe &probe = nullptr);
     // forward_batch with the verify mechanism (the batched MTP verify): each run's GDN states write to its
@@ -1067,7 +1053,7 @@ private:
     size_t attn_ws_bytes_ = 0;
     bool broken_ = false;
     Qwen4ExpProbe default_probe_;  // set_default_probe
-    // PLE rows on the host (runtime/ngram_table gather -> the activation dtype), in pinned buffers [max_tokens, ple_e]
+    // PLE rows on the host (models/qwen4/ngram_table gather -> the activation dtype), in pinned buffers [max_tokens, ple_e]
     // for an async upload. Two, so the next forward's gather (set_lookahead) fills one while this forward's upload
     // reads the other; a buffer is written again only after the forward that uploaded from it ended with its stream
     // sync - the pinned-reuse gate (as for mask_host_ above). Declared before ple_pending_: its worker is joined

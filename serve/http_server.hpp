@@ -1,6 +1,6 @@
 #pragma once
 
-// The HTTP surface on cpp-httplib: POST /v1/chat/completions (JSON or SSE),
+// The HTTP surface on cpp-httplib: POST /v1/chat/completions and POST /v1/responses (JSON or SSE),
 // GET /v1/models, /health, /metrics (Prometheus text), /cache (prefix-reuse counters). Requests are
 // rendered and tokenized on the HTTP thread, then queued on the Engine; a streaming response relays the engine's
 // events as they come, with SSE comment keep-alives while the request waits or prefills; a client that goes away
@@ -8,6 +8,7 @@
 
 #include "serve/engine.hpp"
 #include "serve/grammar_cache.hpp"
+#include "serve/openai.hpp"
 #include "serve/tokenizer.hpp"
 #include "serve/vision_request.hpp"
 
@@ -17,6 +18,10 @@
 
 namespace httplib {
 class Server;
+struct Request;
+namespace ws {
+class WebSocket;
+}
 }
 
 namespace strix {
@@ -24,7 +29,8 @@ namespace strix {
 struct ServerConfig {
     std::string host = "0.0.0.0";
     int port = 5300;
-    std::string model_id = "qwen3.8-flash-next";
+    std::string model_id = "qwen4-35b-a3b";
+    ChatProtocol protocol = ChatProtocol::FlashNext;  // the served model's (chat_protocol_for_model_type)
     SamplingParams defaults;  // generation_config.json's
     // Thinking for requests that don't say (no enable_thinking in any spelling, no reasoning_effort, no budget): false
     // renders them without the think block (config `thinking`).
@@ -67,6 +73,31 @@ private:
     vision::DecodeMemo vision_memo_;      // grids of the images already decoded (their repeats skip the decode)
     std::unique_ptr<httplib::Server> svr_;
     void routes();
+
+    // A parsed chat request made ready for the engine: rendered and tokenized, max_tokens clamped, thinking left
+    // out when there is no room for it, images prepared, the parser, thinking budget and log rows set. Refusals
+    // are ApiError (400 for the request, 503 when the image preprocess slots are all taken).
+    // The Responses route: `history` is the conversation this request continues - cr.messages then holds only the
+    // new turns, rendered after its tokens (render_chat_continuation), and its images come before the new ones.
+    // `prompt_out` receives this request's prompt in the same form (history included), for the route to keep.
+    struct ResponsesConversation {
+        std::vector<int32_t> tokens;  // as rendered: one image_pad per image (the pads not yet expanded)
+        std::vector<std::shared_ptr<const vision::ParsedImage>> images;  // in prompt order; shared between steps
+        // The call ids of the response's tool calls, in call order: Qwen4 orders the tool results that answer them
+        // by these (encode_qwen4_continuation).
+        std::vector<std::string> call_ids;
+    };
+    struct PreparedChat {
+        GenerationRequest gen;
+        std::shared_ptr<json::Value> tools;  // the parser's tools (outlive the request inside the engine)
+        bool clamped = false, thinking_skipped = false;
+    };
+    PreparedChat prepare_chat(int64_t id, const httplib::Request &req, ChatRequest &cr,
+                              const ResponsesConversation *history = nullptr,
+                              ResponsesConversation *prompt_out = nullptr);
+    // One WebSocket connection on /v1/responses, until it closes or the server stops.
+    void serve_responses(const httplib::Request &upgrade, httplib::ws::WebSocket &ws);
+    std::atomic<bool> stopping_{false};
 };
 
 }  // namespace strix

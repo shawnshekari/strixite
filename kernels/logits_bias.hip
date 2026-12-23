@@ -29,7 +29,8 @@ void logits_bias(float *logits, int64_t n_rows, int64_t ld, const LogitBiasEntry
                 (const void *)entries, ", expected both non-null");
     STRIX_CHECK(n_rows >= 1 && n_rows <= INT32_MAX, fn, ": n_rows = ", n_rows, ", expected 1..", INT32_MAX);
     STRIX_CHECK(ld >= 1 && ld <= INT32_MAX, fn, ": ld = ", ld, ", expected 1..", INT32_MAX);
-    STRIX_CHECK(n >= 1 && n <= (int64_t)INT32_MAX * kThreads, fn, ": ", n, " entries, expected >= 1");
+    STRIX_CHECK(n >= 1 && n <= (int64_t)INT32_MAX * kThreads, fn, ": ", n, " entries, expected 1..",
+                (int64_t)INT32_MAX * kThreads, " (one thread per entry, ", kThreads, " per workgroup)");
     const int64_t blocks = (n + kThreads - 1) / kThreads;
     bias_kernel<<<(unsigned)blocks, kThreads, 0, stream>>>(logits, ld, entries, n);
     STRIX_HIP_CHECK(hipGetLastError(), fn, ": launch of ", blocks, " workgroups for ", n, " entries");

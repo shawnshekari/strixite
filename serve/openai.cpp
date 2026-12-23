@@ -41,7 +41,16 @@ const std::string &get_string(const json::Value &v, const char *name) {
     return v.as_string(name);
 }
 
-std::string effort_of(const std::string &e, const char *param) {
+// A client's reasoning effort as the protocol's level. "none" (thinking off) is handled by the caller; so is Qwen4's
+// "off", its own name for it. Qwen4 has no medium level: OpenAI's medium becomes its default, high.
+std::string effort_of(const std::string &e, const char *param, ChatProtocol protocol) {
+    if (protocol == ChatProtocol::Qwen4) {
+        if (e == "xhigh" || e == "high" || e == "low") return e;
+        if (e == "medium") return "high";
+        if (e == "minimal") return "low";
+        bad(param, "'" + std::string(param) + "' is '" + e + "'; supported: xhigh, high, medium (= high), low, "
+                   "minimal (= low), off and none (thinking off)");
+    }
     if (e == "xhigh" || e == "high") return "xhigh";
     if (e == "medium") return "medium";
     if (e == "low" || e == "minimal") return "low";
@@ -195,14 +204,16 @@ std::string error_body(const std::string &message, const std::string &type, cons
     return b.dump();
 }
 
-ChatRequest parse_chat_request(const json::Value &body, const SamplingParams &defaults, bool vision_enabled) {
+ChatRequest parse_chat_request(const json::Value &body, const SamplingParams &defaults, bool vision_enabled,
+                               ChatProtocol protocol) {
     if (!body.is_object()) bad("", std::string("the request body must be a JSON object, got ") + json::type_name(body.type()));
     ChatRequest r;
     r.sampling = defaults;
     const json::Value *messages = field(body, "messages");
     if (!messages || !messages->is_array() || messages->as_array("messages").empty())
         bad("messages", "'messages' must be a non-empty array");
-    r.messages = merge_leading_system(*messages);
+    // Qwen4 takes system turns anywhere, each as its own turn: only Flash-Next's template needs them joined.
+    r.messages = protocol == ChatProtocol::FlashNext ? merge_leading_system(*messages) : *messages;
     for (size_t k = 0; k < r.messages.as_array("messages").size(); ++k) {
         const json::Value &m = r.messages.as_array("messages")[k];
         const std::string mp = "messages[" + std::to_string(k) + "].content";
@@ -314,8 +325,8 @@ ChatRequest parse_chat_request(const json::Value &body, const SamplingParams &de
     // Reasoning effort: a level, or "none" = thinking off.
     const auto effort = [&](const json::Value &v, const char *param) {
         const std::string e = get_string(v, param);
-        if (e == "none") on_off.emplace_back(param, false);
-        else r.template_options.reasoning_effort = effort_of(e, param);
+        if (e == "none" || (protocol == ChatProtocol::Qwen4 && e == "off")) on_off.emplace_back(param, false);
+        else r.template_options.reasoning_effort = effort_of(e, param, protocol);
     };
     if (const json::Value *v = field(body, "reasoning_effort")) effort(*v, "reasoning_effort");
     if (const json::Value *v = field(body, "enable_thinking"); v && !v->is_null())

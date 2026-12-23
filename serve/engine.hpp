@@ -16,6 +16,7 @@
 #include "common/check.hpp"
 #include "runtime/paged_state.hpp"  // PagedState, in the paged-state calls below
 #include "serve/capture.hpp"
+#include "serve/chat_template.hpp"
 #include "serve/output_parser.hpp"
 #include "serve/prompt_cache.hpp"
 #include "serve/grammar.hpp"
@@ -53,11 +54,11 @@ struct BackendStats {
     // counts they ran, and the time they took (the journal line's span: upload + tower + scatter).
     int64_t vision_images = 0, vision_patches = 0, vision_merged_tokens = 0;
     double vision_tower_seconds = 0, vision_tower_max_seconds = 0;
-    // K/V generations (runtime/qwen4exp.hpp Qwen4ExpSession::kv_generation, the kv-generations budget): per slot,
+    // K/V generations (models/qwen4/qwen4exp.hpp Qwen4ExpSession::kv_generation, the kv-generations budget): per slot,
     // the generation its K/V is mapped in (+1 per park, and per reset or resume of a used generation) and the reservation's capacity of them;
     // -1 capacities from a backend without the generation cursor. /metrics' gauges.
     std::vector<int64_t> kv_generation_used, kv_generation_capacity;
-    // The shared parked-generation budget (runtime/qwen4exp.hpp Qwen4ExpSession::parked_generations_used): parks
+    // The shared parked-generation budget (models/qwen4/qwen4exp.hpp Qwen4ExpSession::parked_generations_used): parks
     // taken across the session's life (a resume or eviction never returns one), of the capacity = kv-generations. -1 capacity from a backend without the parked budget.
     int64_t parked_generation_used = 0, parked_generation_capacity = -1;
     // Soft K/V resets (LmBackend::renew): sessions rebuilt on the loaded model since startup. The gauges above
@@ -197,6 +198,13 @@ public:
                                    int64_t n_valid, const LogitMasks *masks = nullptr) {
         check_seq(seq, "forward_rows");
         return forward_rows(ids, n_logits, cands, n_valid, masks);
+    }
+    // forward_image_prefill on seq (each seq keeps its own image positions; the forward runs alone).
+    virtual LogitRows forward_image_prefill(int seq, const std::vector<int32_t> &ids, const PrefillImage &image,
+                                            const std::vector<int64_t> &pos3, int64_t n_logits, bool cands,
+                                            int64_t n_valid, const LogitMasks *masks = nullptr) {
+        check_seq(seq, "forward_image_prefill");
+        return forward_image_prefill(ids, image, pos3, n_logits, cands, n_valid, masks);
     }
     virtual Top2 forward_mtp_top2(int seq, int32_t token_id, int64_t step) {
         check_seq(seq, "forward_mtp_top2");
@@ -439,6 +447,10 @@ struct GenerationRequest {
     // logit_bias (OpenAI): added to every logits row the request samples from (serve/sampler.hpp, LogitBias), thinking
     // and answer alike; null = none. Ids below the tokenizer's size (submit checks).
     std::shared_ptr<const LogitBias> logit_bias;
+    // Return the session's tokens with the result (GenerationResult::session_tokens) - the Responses route keeps a
+    // conversation as tokens for its next step. An image prompt's session is its cache-key stream (each image's rows
+    // as pseudo ids), not its real ids.
+    bool want_session_tokens = false;
     int64_t id = 0;       // the HTTP layer's request id, for log lines ("Request <id>"); 0 = none given
     bool stream = false;  // for the log only (the HTTP layer streams or not)
     // The HTTP layer's rows for the top of the request's log block (label, text; an empty label goes on the row
@@ -461,6 +473,17 @@ bool ends_sentence(std::string_view tail);
 // What the engine feeds ahead of a tool call begun inside the think block (Engine::Options::think_close_on_call):
 // the template's think close; the newline before it is the model's own.
 constexpr const char *kThinkCloseBeforeCall = "</think>\n\n";
+
+// Qwen4's forms of the two: the same words, and its think close with no newline around it (serve/chat_qwen4.hpp).
+// The budget stop's words are Flash-Next's; Qwen4's model card gives none of its own.
+constexpr const char *kThinkingStopQwen4 =
+    "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly "
+    "now.</think>";
+constexpr const char *kThinkCloseBeforeCallQwen4 = "</think>";
+
+// The protocol's thinking stop and think close.
+const char *thinking_stop_text(ChatProtocol protocol);
+const char *think_close_text(ChatProtocol protocol);
 
 constexpr int64_t kMtpMaxDraft = 4;  // rejection-point buckets: j = 0, 1, 2 and 3 or more accepted drafts
 
@@ -489,6 +512,14 @@ struct GenerationResult {
     int64_t think_nudges = 0;          // thinking nudges fed (serve/think_nudge.hpp)
     int64_t think_end_blocked = 0;     // rows where the guard took out an end of turn that was the top token
     int64_t think_closed_for_call = 0;  // think blocks closed ahead of a tool call begun inside them (think_close_on_call)
+    // The model ended its turn (sampled <|im_end|> or <|endoftext|>), as opposed to a stop string, max_tokens, a
+    // cancel or an error - only then is the session's last token the turn's last.
+    bool end_of_turn = false;
+    // want_session_tokens and end_of_turn: the tokens in the slot's session at the end - the prompt (an image
+    // prompt: its cache_key), then every token fed of the response (sampled and injected), the end-of-turn token
+    // included only if a verify fed it.
+    // Empty otherwise.
+    std::vector<int32_t> session_tokens;
 };
 
 // Where the prefill stands (GenerationSink::on_prefill): `processed` of the prompt's `total` tokens are in the KV
@@ -601,6 +632,10 @@ public:
         // generations (a switch: one slot + one parked), so the default leaves room for the requests running when
         // the margin is crossed. 0: off (exhaustion refuses, a restart reclaims).
         int64_t kv_renew_margin = 16;
+        // The served model's chat protocol: picks the texts the engine feeds (thinking_stop_text, think_close_text)
+        // and whether a tag must follow a newline to be structure (Flash-Next only: Qwen4 writes its think and call
+        // tags with no newline around them, so literal_tags has no effect there).
+        ChatProtocol protocol = ChatProtocol::FlashNext;
     };
 
     Engine(LmBackend &backend, const Tokenizer &tok, const Options &options);
@@ -610,9 +645,9 @@ public:
     Engine &operator=(const Engine &) = delete;
     // The backend's n_seqs() slots each serve one conversation at a time: a worker per slot, requests in arrival
     // order (FIFO) to an idle slot - the one the prompt continues, else an empty one, else the least recently used
-    // (dispatch_locked); an image prompt waits for slot 0
-    // (image positions are slot 0's); a prompt that continues a busy slot's running request waits for that slot. Several slots share the GPU through a GpuArbiter (serve/seq_backend.hpp),
-    // which batches their MTP verifies.
+    // (dispatch_locked), image prompts on any slot (each keeps its own image positions); a prompt that continues a
+    // busy slot's running request waits for that slot. Several slots share the GPU through a GpuArbiter
+    // (serve/seq_backend.hpp), which batches their MTP verifies.
 
     void submit(GenerationRequest req, std::shared_ptr<GenerationSink> sink);
     EngineStats stats() const;
@@ -718,6 +753,7 @@ private:
     PromptCache *cache_;
     const int64_t capacity_;
     const int32_t im_start_, im_end_, eot_;
+    const int32_t system_word_;  // the token after <|im_start|> in a system turn ("system")
     const int32_t think_end_;  // </think>
     const TokenMasker masker_;  // structured output's token masks over the logits row (built once, ~35 ms)
     const std::vector<int32_t> thinking_stop_;  // kThinkingStop, tokenized

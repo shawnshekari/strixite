@@ -17,6 +17,22 @@
 
 namespace strix {
 
+const char *thinking_stop_text(ChatProtocol protocol) {
+    switch (protocol) {
+    case ChatProtocol::FlashNext: return kThinkingStop;
+    case ChatProtocol::Qwen4: return kThinkingStopQwen4;
+    }
+    STRIX_FAIL("thinking_stop_text: unknown protocol ", (int)protocol);
+}
+
+const char *think_close_text(ChatProtocol protocol) {
+    switch (protocol) {
+    case ChatProtocol::FlashNext: return kThinkCloseBeforeCall;
+    case ChatProtocol::Qwen4: return kThinkCloseBeforeCallQwen4;
+    }
+    STRIX_FAIL("think_close_text: unknown protocol ", (int)protocol);
+}
+
 namespace {
 double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 }  // namespace
@@ -43,11 +59,12 @@ Engine::Engine(LmBackend &backend, const Tokenizer &tok, const Options &options)
       im_start_(tok.id_of("<|im_start|>")),
       im_end_(tok.id_of("<|im_end|>")),
       eot_(tok.id_of("<|endoftext|>")),
+      system_word_(tok.id_of("system")),
       think_end_(tok.id_of("</think>")),
       masker_(tok, backend.logits_row()),
-      thinking_stop_(tok.encode(kThinkingStop)),
+      thinking_stop_(tok.encode(thinking_stop_text(options.protocol))),
       nudge_{tok.encode(think_nudge1_text(options.think_nudge_wording)), tok.encode(kThinkNudge2)},
-      think_close_(tok.encode(kThinkCloseBeforeCall)),
+      think_close_(tok.encode(think_close_text(options.protocol))),
       call_begin_(tok.id_of("<tool_call>")) {
     STRIX_CHECK(backend.logits_row() >= tok.size(), "Engine: logits rows of ", backend.logits_row(),
                 " are shorter than the tokenizer's ", tok.size(), " tokens");
@@ -64,7 +81,8 @@ Engine::Engine(LmBackend &backend, const Tokenizer &tok, const Options &options)
     STRIX_CHECK(!think_close_.empty() && think_close_.front() == think_end_ &&
                     std::count(think_close_.begin(), think_close_.end(), think_end_) == 1 &&
                     (int64_t)think_close_.size() + 1 <= backend.max_chunk(),
-                "Engine: kThinkCloseBeforeCall tokenizes to ", think_close_.size(),
+                "Engine: the think close before a call (", chat_protocol_name(options.protocol), ") tokenizes to ",
+                think_close_.size(),
                 " tokens, expected </think> first and only once, and room for it + <tool_call> in a backend chunk of ",
                 backend.max_chunk());
     STRIX_CHECK(options_.mtp_margin >= 0.0f, "Engine: mtp_margin ", options_.mtp_margin, ", expected >= 0");
@@ -170,7 +188,7 @@ void Engine::submit(GenerationRequest req, std::shared_ptr<GenerationSink> sink)
             slog(LogLevel::Info, "Request %lld queued: %s ahead of it (Request%s %s running)", (long long)req.id,
                  fmt_n((long long)queue_.size() + stats_.busy).c_str(), stats_.busy > 1 ? "s" : "", running.c_str());
         }
-        queue_.push_back({std::move(req), std::move(sink), now_s()});
+        queue_.push_back({std::move(req), std::move(sink), now_s(), /*slot_why=*/{}});
         ++stats_.queued;
         dispatch_locked();
     }
@@ -183,7 +201,7 @@ void Engine::dispatch_locked() {
     while (!queue_.empty() && fatal_.empty() && !renew_due_ && !renewing_) {
         const GenerationRequest &req = queue_.front().req;
         const std::vector<int32_t> &key = req.image_pos3.empty() ? req.prompt : req.cache_key;
-        // The slot, among the idle ones (an image prompt: slot 0 only, image positions are slot 0's): the one whose
+        // The slot, among the idle ones (image prompts too: every slot keeps its own image positions): the one whose
         // state the prompt continues (its tokens a prefix of the prompt - the same conversation, longest first), else
         // an empty one, else the least recently used (its conversation goes back to the prompt cache). A shared
         // prefix alone (a system prompt and tool list every conversation of a client has) doesn't pick a slot: it
@@ -238,7 +256,6 @@ void Engine::dispatch_locked() {
         int64_t cont_common = 0, pointed_at = 0;
         for (auto &sl : slots_) {
             if (sl->busy) continue;
-            if (!req.image_pos3.empty() && sl->index != 0) continue;
             const size_t n = sl->seq.size();  // an idle slot's tokens don't change (its worker waits for a job)
             if (n == 0) {
                 if (!empty) empty = sl.get();
@@ -1172,15 +1189,17 @@ void Engine::run(Job &job, Slot &sl) {
         // Snapshot points: the prompt's last <|im_start|> (where the generation prompt begins; the next turn resumes
         // there), its second-to-last <|im_start|> (the start of the last user message - the user-turn
         // checkpoint: a client rewriting that message, e.g. dropping a reminder it appended, still matches everything
-        // before it), and - for the disk cache - the second <|im_start|> overall (the end of the system
-        // prompt, shared by every conversation that has it), unless the disk already holds that prefix.
+        // before it), and - for the disk cache - the first <|im_start|> after the leading system turns (the end of
+        // the system prompt, shared by every conversation that has it), unless the disk already holds that prefix.
+        // Flash-Next has one system turn; Qwen4 opens with its effort turn, and the client's system turns follow it.
         int64_t cut = -1, ustart = -1, sys = -1;
         for (int64_t k = P - 1; k > 0; --k)
             if (prompt[(size_t)k] == im_start_) {
                 if (cut < 0) cut = k;
                 else if (ustart < 0) ustart = k;
-                sys = k;
             }
+        for (int64_t k = 1; k < P && sys < 0; ++k)
+            if (prompt[(size_t)k] == im_start_ && !(k + 1 < P && prompt[(size_t)k + 1] == system_word_)) sys = k;
         // A prompt without <|im_start|> (a raw /v1/completions prompt): the turn point is the prompt's end, so a
         // next request that extends it - a benchmark priming a context, then adding to it - resumes there instead of
         // prefilling the primed part again. Chat prompts always have one; nothing changes for them.
@@ -1334,7 +1353,7 @@ void Engine::run(Job &job, Slot &sl) {
         Sampler sampler(req.sampling, tok_.size());
         OutputParser::Config parser_cfg = req.parser;
         // Literal tags (config literal-tags) - not under a response_format grammar, whose think-block end is the token.
-        parser_cfg.literal_tags = options_.literal_tags && !so;
+        parser_cfg.literal_tags = options_.literal_tags && options_.protocol == ChatProtocol::FlashNext && !so;
         OutputParser parser(tok_, parser_cfg);
         ThinkWatch watch{options_.think_nudge_policy};
         // The think-block guard: no end of turn while the think block or a tool call is open - the model reaches for
@@ -1481,6 +1500,7 @@ void Engine::run(Job &job, Slot &sl) {
                 ++res.completion_tokens;
                 if (id == im_end_ || id == eot_) {
                     reason = "stop";
+                    res.end_of_turn = true;
                     break;
                 }
                 if (misplaced_call(id)) {
@@ -1616,6 +1636,7 @@ void Engine::run(Job &job, Slot &sl) {
                     if (v == im_end_ || v == eot_) {
                         step(k, j, j + 1);
                         reason = "stop";
+                        res.end_of_turn = true;
                         break;
                     }
                     if (misplaced_call(v)) {  // fed with the close in a forward of its own, not carried
@@ -1677,6 +1698,7 @@ void Engine::run(Job &job, Slot &sl) {
         if (res.think_end_blocked > 0)
             slog_row(LogLevel::Debug, "guard", "end of turn blocked inside the think block or a tool call %s time%s (it was the top token)",
                      fmt_n(res.think_end_blocked).c_str(), res.think_end_blocked == 1 ? "" : "s");
+        if (req.want_session_tokens && res.end_of_turn) res.session_tokens = sl.seq;
         finish(reason);
         // Captures replay token streams - an image prompt's stream carries image_pad rows without their
         // pixels, so image requests are not captured.

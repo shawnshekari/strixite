@@ -21,12 +21,26 @@
 
 namespace strix {
 
+// The chat protocols the server speaks, one per model family member: the model's config.json model_type picks it.
+//   FlashNext: Qwen3.8-Flash-Next (qwen4_exp_text), this file's render_chat;
+//   Qwen4:     Qwen4-35B-A3B (qwen4_moe_text), serve/chat_qwen4.hpp.
+enum class ChatProtocol { FlashNext, Qwen4 };
+// Throws on a model_type with no protocol, naming the ones there are.
+ChatProtocol chat_protocol_for_model_type(const std::string &model_type);
+const char *chat_protocol_name(ChatProtocol protocol);  // "flash-next" | "qwen4"
+
 struct ChatTemplateOptions {
     bool add_generation_prompt = true;
     std::optional<bool> enable_thinking;          // unset = the template's default (thinking on)
     std::optional<bool> preserve_thinking;        // unset = on (earlier assistant turns keep their reasoning)
-    std::optional<std::string> reasoning_effort;  // "xhigh" | "medium" | "low"; unset = xhigh
+    // FlashNext: "xhigh" | "medium" | "low", unset = xhigh. Qwen4: "xhigh" | "high" | "low" | "off", unset = high.
+    std::optional<std::string> reasoning_effort;
 };
+
+// A past turn's reasoning without the thinking-budget stop it ends in, if it ends in one (the engine's kThinkingStop
+// or the model's own copies of it): a last paragraph of at most 300 bytes that starts with "Considering" and speaks
+// of the user's time. reasoning: already stripped of outer white space; the result is too.
+std::string drop_budget_stop(const std::string &reasoning);
 
 // tools: nullptr or the request's `tools` array (rendered only when it's a non-empty array).
 // plain_spans (optional): set to the byte ranges of the rendered text that came from the request rather than the
@@ -41,5 +55,15 @@ struct ChatTemplateOptions {
 // count by the caller (serve/vision_request.cpp). Videos stay refused.
 std::string render_chat(const json::Value &messages, const json::Value *tools, const ChatTemplateOptions &opt,
                         std::vector<std::pair<size_t, size_t>> *plain_spans = nullptr, bool vision = false);
+
+// The turns that follow a finished assistant turn, for a conversation kept as tokens (the Responses route's
+// previous_response_id): the newline the template puts after that turn's <|im_end|>, `messages` rendered as
+// render_chat renders them there, and the generation prompt. The caller's tokens must end with the assistant turn's
+// <|im_end|>. render_chat(history + messages) == render_chat(history, no generation prompt) +
+// render_chat_continuation(messages) when history ends with an assistant turn and preserve_thinking is unset or on.
+// No system message; preserve_thinking off is refused (the earlier turns' tokens are not re-rendered, so their
+// reasoning stays).
+std::string render_chat_continuation(const json::Value &messages, const ChatTemplateOptions &opt,
+                                     std::vector<std::pair<size_t, size_t>> *plain_spans = nullptr, bool vision = false);
 
 }  // namespace strix

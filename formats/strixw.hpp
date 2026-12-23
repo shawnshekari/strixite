@@ -15,14 +15,15 @@
 namespace strix {
 
 enum class StrixwEncoding : uint8_t { Q4RowMajor = 1, Q4ChunkMajor = 2, BF16 = 3, F32 = 4, I64 = 5, Q8RowMajor = 6,
-                                    Q8ChunkMajor = 7, Q6RowMajor = 8, Q5RowMajor = 9 };
+                                    Q8ChunkMajor = 7, Q6RowMajor = 8, Q5RowMajor = 9, F8RowMajor = 10 };
 enum class StrixwRole : uint8_t { Data = 0, Q = 1, Scale = 2, Min = 3 };
 const char *strixw_encoding_name(StrixwEncoding e);
 const char *strixw_role_name(StrixwRole r);
 
-// v2 added Q8RowMajor, v3 Q8ChunkMajor, v4 Q6RowMajor and Q5RowMajor; the
-// reader also accepts v1-v3 files (subsets).
-constexpr uint32_t kStrixwVersion = 4, kStrixwOldestVersion = 1;
+// v2 added Q8RowMajor, v3 Q8ChunkMajor, v4 Q6RowMajor and Q5RowMajor, v5 F8RowMajor (formats/f8.hpp: an FP8
+// checkpoint's expert codes, Q8RowMajor's components with the FP32 scales' halves in scale and min); the
+// reader also accepts v1-v4 files (subsets).
+constexpr uint32_t kStrixwVersion = 5, kStrixwOldestVersion = 1;
 constexpr size_t kStrixwHeaderBytes = 128, kStrixwTensorAlign = 4096, kStrixwComponentAlign = 256;
 
 struct StrixwPart {

@@ -7,7 +7,24 @@
 
 namespace strix {
 
-namespace {
+// The chat protocols the server speaks, one per model family member: the model's config.json model_type picks it.
+//   FlashNext: Qwen3.8-Flash-Next (qwen4_exp_text), this file's render_chat;
+//   Qwen4:     Qwen4-35B-A3B (qwen4_moe_text), serve/chat_qwen4.hpp.
+ChatProtocol chat_protocol_for_model_type(const std::string &model_type) {
+    if (model_type == "qwen4_exp_text") return ChatProtocol::FlashNext;
+    if (model_type == "qwen4_moe_text") return ChatProtocol::Qwen4;
+    STRIX_FAIL("chat_protocol_for_model_type: model_type '", model_type,
+               "' has no chat protocol; expected qwen4_exp_text (Qwen3.8-Flash-Next) or qwen4_moe_text "
+               "(Qwen4-35B-A3B)");
+}
+
+const char *chat_protocol_name(ChatProtocol protocol) {
+    switch (protocol) {
+    case ChatProtocol::FlashNext: return "flash-next";
+    case ChatProtocol::Qwen4: return "qwen4";
+    }
+    STRIX_FAIL("chat_protocol_name: unknown protocol ", (int)protocol);
+}
 
 // A past turn's thinking that ends in a budget stop is rendered without that last paragraph. A budget stop: a
 // paragraph of at most 300 bytes starting "Considering" that speaks of the user's time ("limited time", "time
@@ -31,6 +48,8 @@ std::string drop_budget_stop(const std::string &reasoning) {
     if (!about_time) return reasoning;
     return unicode::python_strip(reasoning.substr(0, para == std::string::npos ? 0 : para));
 }
+
+namespace {
 
 constexpr const char *kXhigh =
     "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider "
@@ -151,6 +170,128 @@ std::optional<json::Value> arguments_of(const json::Value &call, const std::stri
     return *a;
 }
 
+// The rendered text, and the spans of it that came from the request (render_chat's plain_spans).
+struct Writer {
+    std::string out;
+    std::vector<std::pair<size_t, size_t>> *spans = nullptr;
+    // Appends request-supplied text, recording its span. Request text, span-marked - except at the image offsets (content_of's `images`, ascending, each
+    // holding the placeholder byte): the template's own vision tokens go in UNMARKED (a plain span means
+    // "the user's text - never a control token"; these are the server's control tokens). Every other byte,
+    // 0x01 included, is the request's text.
+    void plain(const std::string &raw, const std::vector<size_t> &images = {}) {
+        size_t at = 0;
+        for (size_t k = 0; k <= images.size(); ++k) {
+            const size_t nxt = k < images.size() ? images[k] : raw.size();
+            STRIX_CHECK(nxt >= at && nxt <= raw.size() && (k == images.size() || raw[nxt] == kVisionPlaceholder),
+                        "chat template: image offset ", k, " of ", images.size(), " is ", nxt,
+                        " - expected ascending placeholder bytes inside the ", raw.size(), "-byte text (from ", at, ")");
+            if (nxt > at) {
+                if (spans) spans->emplace_back(out.size(), out.size() + (nxt - at));
+                out.append(raw, at, nxt - at);
+            }
+            if (k == images.size()) break;
+            out += kVisionTokens;
+            at = nxt + 1;
+        }
+    }
+};
+
+// The index of the last real user query (a user message that isn't just wrapped tool responses), -1 if none.
+long last_user_query(const std::vector<json::Value> &msgs, const std::vector<std::string> &roles,
+                     const std::string &where, bool vision) {
+    for (size_t k = msgs.size(); k-- > 0;) {
+        if (roles[k] != "user") continue;
+        const std::string c = content_of(msgs[k], where + "[" + std::to_string(k) + "].content", false, vision).text;
+        if (!(starts_with(c, "<tool_response>") && ends_with(c, "</tool_response>"))) return (long)k;
+    }
+    return -1;
+}
+
+// The messages' turns (the template's message loop). where: the JSON path of `msgs` for errors; last_query: the
+// index of the last real user query in `msgs` (-1: none in them); role_before: the role of the message rendered
+// just before msgs[0] ("" at the start of a conversation) - a tool result after a tool result continues its user block.
+void render_turns(const std::vector<json::Value> &msgs, const std::vector<std::string> &roles, const std::string &where,
+                  long last_query, const std::string &role_before, const ChatTemplateOptions &opt, bool vision,
+                  Writer &w) {
+    STRIX_CHECK(roles.size() == msgs.size(), "render_turns: ", roles.size(), " roles for ", msgs.size(), " messages in '",
+                where, "'");
+    for (size_t k = 0; k < msgs.size(); ++k) {
+        const std::string path = where + "[" + std::to_string(k) + "]";
+        const json::Value &m = msgs[k];
+        const std::string &role = roles[k];
+        const Content parsed = content_of(m, path + ".content", role == "system", vision);
+        const std::string &content = parsed.text;
+        if (role == "assistant")
+            STRIX_CHECK(parsed.images.empty(), "chat template: '", path,
+                        ".content': assistant messages cannot contain image parts");
+        if (role == "system") {
+            STRIX_CHECK(k == 0, "chat template: '", path, "': System message must be at the beginning.");
+        } else if (role == "user") {
+            w.out += "<|im_start|>user\n";
+            // Tool results a client wrapped in a user message (the template's own test above): the wrapper stays markup.
+            const std::string open = "<tool_response>", close = "</tool_response>";
+            if (content.size() >= open.size() + close.size() && starts_with(content, open.c_str()) && ends_with(content, close)) {
+                w.out += open;
+                std::vector<size_t> inner = parsed.images;  // none sit in the wrapper: it is text at both ends
+                for (size_t &at : inner) at -= open.size();
+                w.plain(content.substr(open.size(), content.size() - open.size() - close.size()), inner);
+                w.out += close;
+            } else {
+                w.plain(content, parsed.images);
+            }
+            w.out += "<|im_end|>\n";
+        } else if (role == "assistant") {
+            std::string reasoning_content;
+            if (const json::Value *r = m.find("reasoning_content"); r && r->is_string())
+                reasoning_content = drop_budget_stop(unicode::python_strip(r->as_string(path)));
+            if (!opt.preserve_thinking.has_value() || *opt.preserve_thinking || (long)k > last_query)
+                w.out += "<|im_start|>assistant\n<think>\n" + reasoning_content + "\n</think>\n\n" + content;
+            else
+                w.out += "<|im_start|>assistant\n" + content;
+            const json::Value *calls = m.find("tool_calls");
+            if (calls && calls->is_array()) {
+                const auto &cs = calls->as_array(path + ".tool_calls");
+                for (size_t j = 0; j < cs.size(); ++j) {
+                    const std::string cp = path + ".tool_calls[" + std::to_string(j) + "]";
+                    STRIX_CHECK(cs[j].is_object(), "chat template: '", cp, "' must be an object");
+                    const json::Value *fn = cs[j].find("function");
+                    const json::Value &call = fn ? *fn : cs[j];
+                    const std::string fp = fn ? cp + ".function" : cp;
+                    STRIX_CHECK(call.is_object(), "chat template: '", fp, "' must be an object");
+                    const json::Value *name = call.find("name");
+                    STRIX_CHECK(name != nullptr, "chat template: '", fp, "' has no 'name'");
+                    const std::string &nm = name->as_string(fp + ".name");
+                    if (j == 0) w.out += (content.empty() ? "" : "\n\n");
+                    else w.out += "\n";
+                    w.out += "<tool_call>\n<function=" + nm + ">\n";
+                    if (const auto args = arguments_of(call, fp))
+                        for (const auto &[an, av] : args->as_object(fp + ".arguments")) {
+                            w.out += "<parameter=" + an + ">\n";
+                            w.plain(av.is_string() ? av.as_string(an) : av.dump_python());
+                            w.out += "\n</parameter>\n";
+                        }
+                    w.out += "</function>\n</tool_call>";
+                }
+            } else {
+                STRIX_CHECK(!calls || calls->is_null(), "chat template: '", path, ".tool_calls' must be an array, got ",
+                            json::type_name(calls->type()));
+            }
+            w.out += "<|im_end|>\n";
+        } else if (role == "tool") {
+            // The template opens a user block only after another message (k > 0); a tool result first in the whole
+            // conversation (role_before "") gets none.
+            const std::string &before = k > 0 ? roles[k - 1] : role_before;
+            if (!before.empty() && before != "tool") w.out += "<|im_start|>user";
+            w.out += "\n<tool_response>\n";
+            w.plain(content, parsed.images);
+            w.out += "\n</tool_response>";
+            if (k + 1 == msgs.size() || roles[k + 1] != "tool") w.out += "<|im_end|>\n";
+        } else {
+            STRIX_FAIL("chat template: '", path, ".role' is '", role, "': Unexpected message role.");
+        }
+    }
+}
+
 }  // namespace
 
 std::string render_chat(const json::Value &messages, const json::Value *tools, const ChatTemplateOptions &opt,
@@ -170,142 +311,68 @@ std::string render_chat(const json::Value &messages, const json::Value *tools, c
         else if (effort == "low") reasoning = kLow;
     }
 
-    std::string out;
-    // Appends request-supplied text, recording its span.
-    // Request text, span-marked - except at the image offsets (content_of's `images`, ascending, each
-    // holding the placeholder byte): the template's own vision tokens go in UNMARKED (a plain span means
-    // "the user's text - never a control token"; these are the server's control tokens). Every other byte,
-    // 0x01 included, is the request's text. With no images the lambda is today's, byte-identical.
-    const auto plain = [&](const std::string &raw, const std::vector<size_t> &images = {}) {
-        size_t at = 0;
-        for (size_t k = 0; k <= images.size(); ++k) {
-            const size_t nxt = k < images.size() ? images[k] : raw.size();
-            STRIX_CHECK(nxt >= at && nxt <= raw.size() && (k == images.size() || raw[nxt] == kVisionPlaceholder),
-                        "chat template: image offset ", k, " of ", images.size(), " is ", nxt,
-                        " - expected ascending placeholder bytes inside the ", raw.size(), "-byte text (from ", at, ")");
-            if (nxt > at) {
-                if (plain_spans) plain_spans->emplace_back(out.size(), out.size() + (nxt - at));
-                out.append(raw, at, nxt - at);
-            }
-            if (k == images.size()) break;
-            out += kVisionTokens;
-            at = nxt + 1;
-        }
-    };
+    Writer w;
+    w.spans = plain_spans;
     const bool have_tools = tools && tools->is_array() && !tools->as_array("tools").empty();
     if (have_tools) {
-        out += "<|im_start|>system\n";
-        if (!reasoning.empty()) out += reasoning + "\n\n";
-        out += kToolsIntro;
-        for (const json::Value &tool : tools->as_array("tools")) out += "\n", plain(tool.dump_python());
-        out += "\n</tools>";
-        out += kToolsFormat;
+        w.out += "<|im_start|>system\n";
+        if (!reasoning.empty()) w.out += reasoning + "\n\n";
+        w.out += kToolsIntro;
+        for (const json::Value &tool : tools->as_array("tools")) w.out += "\n", w.plain(tool.dump_python());
+        w.out += "\n</tools>";
+        w.out += kToolsFormat;
         if (roles[0] == "system") {
             const std::string c = content_of(msgs[0], "messages[0].content", true, vision).text;
-            if (!c.empty()) out += "\n\n", plain(c);
+            if (!c.empty()) w.out += "\n\n", w.plain(c);
         }
-        out += "<|im_end|>\n";
+        w.out += "<|im_end|>\n";
     } else if (roles[0] == "system") {
         const std::string c = content_of(msgs[0], "messages[0].content", true, vision).text;
         if (!c.empty()) {
-            out += "<|im_start|>system\n" + (reasoning.empty() ? "" : reasoning + "\n\n");
-            plain(c);
-            out += "<|im_end|>\n";
+            w.out += "<|im_start|>system\n" + (reasoning.empty() ? "" : reasoning + "\n\n");
+            w.plain(c);
+            w.out += "<|im_end|>\n";
         }
-        else if (!reasoning.empty()) out += "<|im_start|>system\n" + reasoning + "<|im_end|>\n";
+        else if (!reasoning.empty()) w.out += "<|im_start|>system\n" + reasoning + "<|im_end|>\n";
     } else if (!reasoning.empty()) {
-        out += "<|im_start|>system\n" + reasoning + "<|im_end|>\n";
+        w.out += "<|im_start|>system\n" + reasoning + "<|im_end|>\n";
     }
 
-    // The last real user query (a user message that isn't just wrapped tool responses).
-    long last_query = -1;
-    for (size_t k = msgs.size(); k-- > 0;) {
-        if (roles[k] != "user") continue;
-        const std::string c = content_of(msgs[k], "messages[" + std::to_string(k) + "].content", false, vision).text;
-        if (!(starts_with(c, "<tool_response>") && ends_with(c, "</tool_response>"))) {
-            last_query = (long)k;
-            break;
-        }
-    }
+    const long last_query = last_user_query(msgs, roles, "messages", vision);
     STRIX_CHECK(last_query >= 0, "chat template: No user query found in messages.");
 
-    for (size_t k = 0; k < msgs.size(); ++k) {
-        const std::string path = "messages[" + std::to_string(k) + "]";
-        const json::Value &m = msgs[k];
-        const std::string &role = roles[k];
-        const Content parsed = content_of(m, path + ".content", role == "system", vision);
-        const std::string &content = parsed.text;
-        if (role == "assistant")
-            STRIX_CHECK(parsed.images.empty(), "chat template: '", path,
-                        ".content': assistant messages cannot contain image parts");
-        if (role == "system") {
-            STRIX_CHECK(k == 0, "chat template: '", path, "': System message must be at the beginning.");
-        } else if (role == "user") {
-            out += "<|im_start|>user\n";
-            // Tool results a client wrapped in a user message (the template's own test above): the wrapper stays markup.
-            const std::string open = "<tool_response>", close = "</tool_response>";
-            if (content.size() >= open.size() + close.size() && starts_with(content, open.c_str()) && ends_with(content, close)) {
-                out += open;
-                std::vector<size_t> inner = parsed.images;  // none sit in the wrapper: it is text at both ends
-                for (size_t &at : inner) at -= open.size();
-                plain(content.substr(open.size(), content.size() - open.size() - close.size()), inner);
-                out += close;
-            } else {
-                plain(content, parsed.images);
-            }
-            out += "<|im_end|>\n";
-        } else if (role == "assistant") {
-            std::string reasoning_content;
-            if (const json::Value *r = m.find("reasoning_content"); r && r->is_string())
-                reasoning_content = drop_budget_stop(unicode::python_strip(r->as_string(path)));
-            if (!opt.preserve_thinking.has_value() || *opt.preserve_thinking || (long)k > last_query)
-                out += "<|im_start|>assistant\n<think>\n" + reasoning_content + "\n</think>\n\n" + content;
-            else
-                out += "<|im_start|>assistant\n" + content;
-            const json::Value *calls = m.find("tool_calls");
-            if (calls && calls->is_array()) {
-                const auto &cs = calls->as_array(path + ".tool_calls");
-                for (size_t j = 0; j < cs.size(); ++j) {
-                    const std::string cp = path + ".tool_calls[" + std::to_string(j) + "]";
-                    STRIX_CHECK(cs[j].is_object(), "chat template: '", cp, "' must be an object");
-                    const json::Value *fn = cs[j].find("function");
-                    const json::Value &call = fn ? *fn : cs[j];
-                    const std::string fp = fn ? cp + ".function" : cp;
-                    STRIX_CHECK(call.is_object(), "chat template: '", fp, "' must be an object");
-                    const json::Value *name = call.find("name");
-                    STRIX_CHECK(name != nullptr, "chat template: '", fp, "' has no 'name'");
-                    const std::string &nm = name->as_string(fp + ".name");
-                    if (j == 0) out += (content.empty() ? "" : "\n\n");
-                    else out += "\n";
-                    out += "<tool_call>\n<function=" + nm + ">\n";
-                    if (const auto args = arguments_of(call, fp))
-                        for (const auto &[an, av] : args->as_object(fp + ".arguments")) {
-                            out += "<parameter=" + an + ">\n";
-                            plain(av.is_string() ? av.as_string(an) : av.dump_python());
-                            out += "\n</parameter>\n";
-                        }
-                    out += "</function>\n</tool_call>";
-                }
-            } else {
-                STRIX_CHECK(!calls || calls->is_null(), "chat template: '", path, ".tool_calls' must be an array, got ",
-                            json::type_name(calls->type()));
-            }
-            out += "<|im_end|>\n";
-        } else if (role == "tool") {
-            if (k > 0 && roles[k - 1] != "tool") out += "<|im_start|>user";
-            out += "\n<tool_response>\n";
-            plain(content, parsed.images);
-            out += "\n</tool_response>";
-            if (k + 1 == msgs.size() || roles[k + 1] != "tool") out += "<|im_end|>\n";
-        } else {
-            STRIX_FAIL("chat template: '", path, ".role' is '", role, "': Unexpected message role.");
-        }
-    }
+    render_turns(msgs, roles, "messages", last_query, "", opt, vision, w);
     if (opt.add_generation_prompt) {
-        out += "<|im_start|>assistant\n";
-        out += opt.enable_thinking.has_value() && !*opt.enable_thinking ? "<think>\n\n</think>\n\n" : "<think>\n";
+        w.out += "<|im_start|>assistant\n";
+        w.out += opt.enable_thinking.has_value() && !*opt.enable_thinking ? "<think>\n\n</think>\n\n" : "<think>\n";
     }
-    return out;
+    return std::move(w.out);
+}
+
+std::string render_chat_continuation(const json::Value &messages, const ChatTemplateOptions &opt,
+                                     std::vector<std::pair<size_t, size_t>> *plain_spans, bool vision) {
+    if (plain_spans) plain_spans->clear();
+    const auto &msgs = messages.as_array("input");
+    STRIX_CHECK(!msgs.empty(), "chat template continuation: no new messages - a continuation needs at least one");
+    STRIX_CHECK(!opt.preserve_thinking.has_value() || *opt.preserve_thinking,
+                "chat template continuation: preserve_thinking is off, but a continuation keeps the earlier turns' "
+                "tokens as they are (their reasoning included)");
+    std::vector<std::string> roles;
+    for (size_t k = 0; k < msgs.size(); ++k) {
+        roles.push_back(role_of(msgs[k], "input[" + std::to_string(k) + "]"));
+        STRIX_CHECK(roles.back() != "system", "chat template continuation: 'input[", k,
+                    "]' is a system message; the system prompt belongs to the conversation's first request");
+    }
+    Writer w;
+    w.spans = plain_spans;
+    // The stored turn ends with <|im_end|>; the template follows every turn's <|im_end|> with a newline.
+    w.out += "\n";
+    render_turns(msgs, roles, "input", last_user_query(msgs, roles, "input", vision), "assistant", opt, vision, w);
+    if (opt.add_generation_prompt) {
+        w.out += "<|im_start|>assistant\n";
+        w.out += opt.enable_thinking.has_value() && !*opt.enable_thinking ? "<think>\n\n</think>\n\n" : "<think>\n";
+    }
+    return std::move(w.out);
 }
 
 }  // namespace strix
