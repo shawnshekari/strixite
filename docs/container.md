@@ -2,8 +2,8 @@
 
 The container image has the server and its tools already built, with the ROCm runtime they need inside. You don't
 install ROCm or a compiler, and it runs on any Linux distribution with podman or docker. You still download the
-weights yourself (they're ~115 GiB and stay on your disk, outside the image), and the host still needs one kernel
-setting the container can't make for you.
+weights yourself (the default model's are ~47 GiB and stay on your disk, outside the image), and the host still
+needs one kernel setting the container can't make for you.
 
 ```mermaid
 flowchart LR
@@ -48,8 +48,8 @@ sudo usermod -aG render,video $USER  # if not; then log out and back in
 
 ```sh
 pip install -U huggingface_hub   # provides the `hf` command, if you don't have it
-hf download wemoh/Qwen3.8-Flash-Next-strixw --local-dir ~/models/strix-infer
-(cd ~/models/strix-infer && sha256sum -c sha256.txt)
+hf download wemoh/Qwen4-35B-A3B-strixw --local-dir ~/models/strix-infer
+(cd ~/models/strix-infer && sha256sum -c sha256-qwen4.txt)
 ```
 
 Every line should end in `OK`. Leave ~150 GB free on that disk beyond the weights: the server keeps a prompt cache
@@ -66,7 +66,7 @@ podman run -d --name strixite \
   -p 5300:5300 \
   -v ~/models/strix-infer:/models \
   --stop-timeout 90 \
-  ghcr.io/shawnshekari/strixite:v0.7.1
+  ghcr.io/shawnshekari/strixite:v0.8.0
 ```
 
 What each line is for:
@@ -79,12 +79,12 @@ What each line is for:
 | `--security-opt label=disable` | on SELinux systems (Fedora, RHEL), without it the container may not read files in your home directory, and the server stops with "can't open ... generation_config.json". Harmless where SELinux is off |
 | `-p 5300:5300` | the API port; change the first number to publish it elsewhere |
 | `-v ~/models/strix-infer:/models` | your weights, and the prompt cache (`/models/prompt-cache`, created on first use) - so the mount must be writable |
-| `:v0.7.1` | the release; `:latest` is the newest release |
+| `:v0.8.0` | the release; `:latest` is the newest release |
 | `--stop-timeout 90` | on stop, the server first writes the conversations in its prompt cache's RAM to disk (up to ~40 s); `podman stop` / `docker stop` would otherwise kill it after 10 s - [Memory](memory.md#stopping-and-restarting) |
 
 The server loads the weights in ~30 s. **Settings:** the image runs with the release's `deploy/strix-server.conf`;
-any setting can be changed by adding its flag after the image name, e.g. `... strixite:v0.7.1 --capacity 262144`.
-The full list: `podman run --rm ghcr.io/shawnshekari/strixite:v0.7.1 --help`.
+any setting can be changed by adding its flag after the image name, e.g. `... strixite:v0.8.0 --capacity 262144`.
+The full list: `podman run --rm ghcr.io/shawnshekari/strixite:v0.8.0 --help`.
 
 ## 4. Check it
 
@@ -95,7 +95,7 @@ curl -s 127.0.0.1:5300/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"messages":[{"role":"user","content":"Hello!"}]}'
 ```
 
-Point any OpenAI-compatible client at `http://<your-machine>:5300/v1`, model `qwen3.8-flash-next`. The server has no
+Point any OpenAI-compatible client at `http://<your-machine>:5300/v1`, model `qwen4-35b-a3b`. The server has no
 authentication: run it on a trusted network, or publish the port on localhost only (`-p 127.0.0.1:5300:5300`).
 
 ## 5. Start it at boot (optional)
@@ -105,10 +105,10 @@ With podman, a Quadlet file turns the container into a systemd service. Save thi
 
 ```ini
 [Unit]
-Description=strixite (Qwen3.8-Flash-Next on Strix Halo)
+Description=strixite (Qwen4-35B-A3B on Strix Halo)
 
 [Container]
-Image=ghcr.io/shawnshekari/strixite:v0.7.1
+Image=ghcr.io/shawnshekari/strixite:v0.8.0
 ContainerName=strixite
 AddDevice=/dev/kfd
 AddDevice=/dev/dri
@@ -142,7 +142,36 @@ loginctl enable-linger $USER           # start at boot, before you log in
 `RestartSec=15`: if the port is still held by a server that just stopped, systemd retries patiently instead of giving
 up after five quick failures.
 
+## Running Flash-Next instead
+
+v0.8.0 serves Qwen4-35B-A3B by default. If you'd rather keep Qwen3.8-Flash-Next - its files are about 115 GiB and
+you may already have them - the same image serves it: add `--entrypoint strix_server` before the image name, and
+`--config /opt/strixite/strix-server-flash-next.conf` (the Flash-Next settings file, shipped in the image) after
+it:
+
+```sh
+podman run -d --name strixite \
+  --device /dev/kfd --device /dev/dri \
+  --group-add keep-groups \
+  --security-opt seccomp=unconfined \
+  --security-opt label=disable \
+  -p 5300:5300 \
+  -v ~/models/strix-infer:/models \
+  --stop-timeout 90 \
+  --entrypoint strix_server \
+  ghcr.io/shawnshekari/strixite:v0.8.0 \
+  --config /opt/strixite/strix-server-flash-next.conf
+```
+
+With a Quadlet file, add `Entrypoint=strix_server` and
+`Exec=--config /opt/strixite/strix-server-flash-next.conf` to `[Container]` instead (`Entrypoint=` needs podman
+5.0 or newer; on older ones use `PodmanArgs=--entrypoint strix_server`). [Upgrading](upgrading.md#stay-on-flash-next)
+walks through the whole move.
+
 ## Upgrading
+
+Moving from v0.7.x to v0.8.0 also changes the default model: [Upgrading](upgrading.md) walks through moving to
+Qwen4, or staying on Flash-Next, step by step. The general procedure:
 
 ```sh
 podman pull ghcr.io/shawnshekari/strixite:v0.X.Y
@@ -174,8 +203,8 @@ Fedora 43 (`fedora-minimal`), `strix_server`, `inspect_strixw` and the converter
 
 ```sh
 podman run --rm --device /dev/kfd --device /dev/dri --group-add keep-groups --security-opt label=disable \
-  -v ~/models/strix-infer:/models --entrypoint inspect_strixw ghcr.io/shawnshekari/strixite:v0.7.1 \
-  /models/converted/Qwen3.8-Flash-Next.U-gdn_in-g128/weights.strixw --verify
+  -v ~/models/strix-infer:/models --entrypoint inspect_strixw ghcr.io/shawnshekari/strixite:v0.8.0 \
+  /models/converted/Qwen4-35B-A3B.q8/weights.strixw --verify
 ```
 
 The image is built from the release tag with `deploy/container/build-image.sh`, so you can build it yourself from
