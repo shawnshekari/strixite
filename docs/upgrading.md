@@ -65,8 +65,11 @@ systemctl --user daemon-reload
 systemctl --user restart strix-server
 ```
 
-(The `daemon-reload` covers the unit file itself changing in the update. Logs:
-`journalctl --user -u strix-server.service`.)
+The `daemon-reload` covers the unit file itself changing in the update. It only helps if systemd uses the checkout's
+own file, which is what `systemctl --user link` sets up. `systemctl --user cat strix-server` shows the file in use on
+its first line. If that is a copy you made, or you edited the checkout's file, take the new
+`deploy/strix-server.service` and put your paths back: the old one still names the Flash-Next weights, which don't
+work with Qwen4's settings. Logs: `journalctl --user -u strix-server.service`.
 
 #### podman or docker
 
@@ -138,7 +141,9 @@ Environment=STRIX_CONFIG=%h/src/strix-infer/deploy/strix-server-flash-next.conf
 Environment=STRIX_WEIGHTS=%h/models/strix-infer/converted/Qwen3.8-Flash-Next.U-gdn_in-g128/weights.strixw
 ```
 
-The first line picks the Flash-Next settings file; the second names the Flash-Next weights file to serve. Then:
+The first line picks the Flash-Next settings file; the second names the Flash-Next weights file to serve. If you run
+your own copy of the unit file, replace it with the new `deploy/strix-server.service` first and put your paths back,
+because the old one doesn't read `STRIX_CONFIG`. Then:
 
 ```sh
 systemctl --user daemon-reload
