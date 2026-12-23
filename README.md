@@ -24,7 +24,7 @@ conversation grows. Written from scratch for one chip.
 | **Prefill** | ~3,190 tokens/s on a 32k prompt, ~2,620 on a 481k one | ~1,460 tokens/s over a real 461k-token conversation |
 | **Context** | 512k tokens in each of two slots, or 1M in one | 512k tokens |
 | **Weights** | 35 GiB, 8-bit | 66 GiB, 4- and 8-bit |
-| **Agent tasks** | @@Q4AGENT | 19 / 19 on terminal-bench-mini's core suite |
+| **Agent tasks** | not measured yet | 19 / 19 on terminal-bench-mini's core suite |
 
 All on one AMD Strix Halo with 128 GB.
 
