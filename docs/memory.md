@@ -5,7 +5,7 @@ cache that makes switching between conversations cheap. The shipped settings ass
 128 GB, nothing else running - because that's where it's fastest, and it's how I run it.
 
 If your Strix Halo is also your desktop, or runs another model next to strixite, it works too: you change a couple of
-settings and give up some context length or some caching. This page explains where the memory goes, what the server
+settings and give up some caching, or some context length. This page explains where the memory goes, what the server
 does to stay out of trouble, and which settings to change for your machine.
 
 **The short version:**
@@ -13,15 +13,15 @@ does to stay out of trouble, and which settings to change for your machine.
 | your machine | what to do |
 |---|---|
 | dedicated to strixite, headless | nothing - the defaults are for you |
-| also your desktop (browser, IDE, ...) | `capacity = 262144` and `prompt-cache-ram-margin-gib = 8` in `deploy/strix-server.conf` |
-| also runs another model | lower `capacity` (and maybe `ngram-cache-rows`) until the startup check passes - [worked example below](#another-model-next-to-strixite) |
+| also your desktop (browser, IDE, ...) | `prompt-cache-ram-margin-gib = 8` in `deploy/strix-server.conf`, and with Qwen3.8-Flash-Next also `capacity = 262144` |
+| also runs another model | often nothing with Qwen4; otherwise lower `capacity` until the startup check passes - [worked example below](#another-model-next-to-strixite) |
 | you'd rather not think about it | `low-memory = adapt`: the server starts anyway and turns its caches down, telling you what each step costs |
 
 ## Why memory needs care on a Strix Halo
 
 A graphics card has its own memory (VRAM). Strix Halo doesn't: the GPU and the CPU share the same 128 GB, and the
 GPU's allocations come out of system memory (the kernel parameters in the Quick start's step 1 let it use nearly all
-of it). That's what makes a ~180B-parameter model fit at all - and it means the model, the operating system, your
+of it). That's what makes models this big fit at all - and it means the model, the operating system, your
 desktop and anything else you run all draw from one pool.
 
 The number to watch is **MemAvailable** (in `/proc/meminfo`, or the "available" column of `free -g`): how much
@@ -32,48 +32,53 @@ power-cycle it. I've had all three. Everything on this page is about never getti
 
 ## Where the 128 GB goes
 
-With the shipped settings (`capacity = 524288`, `total-slots = 2`, `chunk = 16384`) on my machine:
+With the shipped settings (Qwen4-35B-A3B, `capacity = 524288`, `total-slots = 2`, `chunk = 16384`) on my machine:
 
 | what | size | fixed or growing |
 |---|---|---|
-| **GPU buffers**: the weights (~66 GiB) and, per slot, the state and work buffers | 84.7 GiB | fixed at startup - nothing on the GPU grows afterwards |
-| **one slot's K/V for a full 512k conversation** | 8.2 GiB | held back at startup but not used yet - the slots map K/V pages as conversations fill them ([below](#slots-conversations-at-once)) |
-| **n-gram row cache** (`ngram-cache-rows = 8388608`) | 3.0 GiB | fixed at startup |
+| **GPU buffers**: the weights (~36 GiB), the state of each slot, and the work buffers | 51.3 GiB | fixed at startup - nothing on the GPU grows afterwards except the K/V below |
+| **one slot's K/V for a full 512k conversation** | 7.0 GiB | held back at startup but not used yet - the slots map K/V pages as conversations fill them ([below](#slots-conversations-at-once)) |
+| **n-gram row cache** (`ngram-cache-rows = 8388608`) | 2.5 GiB | fixed at startup |
 | **prompt cache, RAM tier** | 0 at startup, grows with use | saved conversations, a few GB each |
-| **resume points** (`prompt-cache-points = 16`) | 0 at startup, up to ~1.8 GiB | small states at message boundaries ([server.md](server.md#editing-old-messages-resume-points)); the first thing to go when memory is short |
+| **resume points** (`prompt-cache-points = 16`) | 0 at startup, grows a little | small states at message boundaries ([server.md](server.md#editing-old-messages-resume-points)); the first thing to go when memory is short |
 | **the margin** (`prompt-cache-ram-margin-gib = 5`) | 5 GiB | kept free for the kernel and everything else |
 | the operating system, services | a few GiB | |
 
-That leaves **about 23 GiB of MemAvailable** right after the server loads with two slots, of which the 8.2 GiB K/V
-hold above is the one thing earmarked - the prompt cache lives in what's left above the margin.
+That leaves **about 65 GiB of MemAvailable** right after the server loads. 7 GiB of it is held for one conversation's
+K/V and 5 GiB is the margin, so the prompt cache can grow to **about 50 GiB**.
 
 ```mermaid
 flowchart LR
-    total["128 GB"] --> gpu["GPU buffers<br/>84.7 GiB<br/>(weights, two slots' state)"]
-    total --> rows["n-gram row cache<br/>3.0 GiB"]
+    total["128 GB"] --> gpu["GPU buffers<br/>51.3 GiB<br/>(weights, two slots' state)"]
+    total --> rows["n-gram row cache<br/>2.5 GiB"]
     total --> os["OS + services"]
-    total --> avail["MemAvailable after loading<br/>~23 GiB"]
-    avail --> kv["one slot's full K/V<br/>8.2 GiB, held, mapped as used"]
+    total --> avail["MemAvailable after loading<br/>~65 GiB"]
+    avail --> kv["one slot's full K/V<br/>7.0 GiB, held, mapped as used"]
     avail --> tier["prompt cache RAM tier<br/>grows with use, gives memory back"]
     avail --> margin["the margin<br/>5 GiB, never used by the cache"]
 ```
+
+**If you stay on Qwen3.8-Flash-Next**, its weights are about 30 GiB bigger. With the same two slots of 512k it takes
+84.7 GiB of GPU buffers and a 3.0 GiB row cache, and holds 8.2 GiB for the K/V. About 32 GiB is available after loading,
+which leaves the prompt cache about 19 GiB. The rest of this page works the same way for both models; the numbers are
+Qwen4's unless they say otherwise.
 
 What each one is for:
 
 - **The context** (`capacity`): the longest conversation the server will hold. Its K/V memory no longer costs
   anything from the first token - a slot maps K/V pages as a conversation fills them, and startup holds back only
   one slot's worth at full depth (a deeper conversation is served by that slot, not by more reservations). What
-  every slot costs from the start is its fixed state and work buffers, about a GiB each. A 256k context lightens
+  every slot costs from the start is its fixed state and work buffers, about 0.6 GiB each. A 256k context lightens
   both - the [slot recipes](#more-conversations-at-once) show measured configs.
-- **The n-gram row cache**: the model has a 51B-parameter n-gram table that stays on the SSD; the rows it actually
-  uses are cached in RAM so a prompt reads less from disk. 8M rows (3 GiB) is enough for several long agent
-  sessions to share. Shrinking it to 262,144 rows frees 2.9 GiB and only costs some extra SSD reads while reading a
+- **The n-gram row cache**: the model has a large n-gram table (10.7 GiB) that stays on the SSD; the rows it actually
+  uses are cached in RAM so a prompt reads less from disk. 8M rows (2.5 GiB) is enough for several long agent
+  sessions to share. Shrinking it to 262,144 rows frees about 2.4 GiB and only costs some extra SSD reads while reading a
   prompt.
 - **The prompt cache**: a coding agent sends the same long conversation again and again, a bit longer each turn,
   and often switches between conversations (the main session, a subagent, another project). Without a cache, every
-  switch means reading the whole conversation again - at ~1,600 tokens/s, a 200k-token conversation is about two
-  minutes. The prompt cache saves each conversation's state after a turn: a saved state is about 17 KiB per token
-  plus 0.12 GB, so ~1.8 GB for a 100k-token conversation and ~3.6 GB for 200k. Coming back to one from RAM takes
+  switch means reading the whole conversation again - at ~3,000 tokens/s, a 200k-token conversation is more than a
+  minute. The prompt cache saves each conversation's state after a turn: a saved state is about 14 KiB per token,
+  so ~1.5 GB for a 100k-token conversation and ~3 GB for 200k. Coming back to one from RAM takes
   about a second; from disk, a few seconds. RAM is the fast tier; the disk (capped at 128 GiB) holds the rest and
   survives restarts.
 
@@ -118,33 +123,29 @@ can be bigger than 5 GiB at once. 8 GiB gives those bursts room without the cach
 After the weights are loaded, the server measures MemAvailable and checks that it covers **the margin plus one
 saved conversation at full capacity** - the biggest save it might ever have to make. The one slot's full K/V held
 back for depth is subtracted from the measurement first: the server must be able to lose it to a conversation at
-any time and still meet the rule. With the shipped settings the check needs 5 + 8.3 = 13.3 GiB, and my dedicated
-machine has 23.2 after loading, 15.0 once the 8.2 GiB hold is set aside. The startup log says so in one line:
+any time and still meet the rule. With the shipped settings the check needs 5 + 7.0 = 12.0 GiB. My dedicated machine
+has 64.7 after loading, and 57.7 once the 7.0 GiB hold is set aside. The startup log says so in one line:
 
 ```
-startup: memory: MemAvailable 23.2 GiB after loading (GPU buffers 84.7 GiB for 2 slots, n-gram row cache 3.0 GiB)
-less 8.2 GiB held for one slot's K/V at full capacity (paged: mapped as conversations fill it); needs the prompt
-cache's RAM margin 5.0 GiB + one state at full capacity (524,288 tokens) 8.3 GiB = 13.3 GiB
+startup: memory: MemAvailable 64.7 GiB after loading (GPU buffers 51.3 GiB for 2 slots, n-gram row cache 2.5 GiB)
+less 7.0 GiB held for one slot's K/V at full capacity (paged: mapped as conversations fill it) = 57.7 GiB; needs the
+prompt cache's RAM margin 5.0 GiB + one state at full capacity (524,288 tokens) 7.0 GiB = 12.0 GiB
 ```
 
-(The numbers below and in the examples are from my machine at these settings; your line has yours.)
-
-That's about 3 GiB of slack above the rule. The bigger change is what it costs to have two slots at all: v0.4.0,
-with every slot's K/V committed up front, needed 91.9 GiB of GPU buffers for a *single* 512k slot; two slots now
-take 84.7, because a slot no longer pays for depth it isn't using. "Nothing else running" still matters for the
-prompt cache: everything other processes hold comes out of its RAM tier.
+(The numbers here and in the examples are from my machine at these settings; your line has yours. Before v0.8.0 the
+line printed the number *after* the hold and still called it MemAvailable, so don't compare the two directly.)
 
 `low-memory` decides what happens when it doesn't fit:
 
 - **`fail`** (the default): the server exits with status 4 and a message that says what it measured, what it needed
-  and which settings would fit. From my machine with 12 GiB taken by something else:
+  and which settings would fit. With 50 GiB taken by something else it looks like this:
 
   ```
-  fatal: not enough memory for these settings: MemAvailable 9.8 GiB after loading (...), short of the prompt
-  cache's RAM margin 5.0 GiB + one state at full capacity (524,288 tokens) 8.3 GiB = 13.3 GiB by 3.5 GiB.
-  To fit: free memory (another process?), or change: capacity = 262144 (state 4.2 GiB, at least 4.1 GiB less GPU
-  memory), capacity = 131072 (state 2.1 GiB, at least 6.1 GiB less GPU memory), ngram-cache-rows = 262144 (frees
-  2.9 GiB), prompt-cache-gib = 0 (no prompt cache). Or set low-memory = adapt ...
+  fatal: not enough memory for these settings: MemAvailable 14.7 GiB after loading (...) less 7.0 GiB held for one
+  slot's K/V at full capacity (...) = 7.7 GiB, short of the prompt cache's RAM margin 5.0 GiB + one state at full
+  capacity (524,288 tokens) 7.0 GiB = 12.0 GiB by 4.3 GiB. To fit: free memory (another process?), or change:
+  capacity = 262144 (state 3.5 GiB, at least 3.5 GiB less GPU memory), capacity = 131072 (state 1.8 GiB, at least
+  5.2 GiB less GPU memory), ngram-cache-rows = 262144 (frees 2.4 GiB), ... Or set low-memory = adapt ...
   ```
 
   The systemd unit (`deploy/strix-server.service`) and the container's [Quadlet file](container.md) don't restart on
@@ -173,9 +174,9 @@ are read once for all of them and two conversations generate nearly twice what o
 (two 512k slots are the shipped default); shallow ones run in crowds - [the recipe table](#more-conversations-at-once)
 shows how many fit.
 
-What a slot costs: about a GiB fixed (state and work buffers) at startup, and K/V memory only as its conversation
+What a slot costs: about 0.6 GiB fixed (state and work buffers) at startup, and K/V memory only as its conversation
 grows - the slot's full K/V is reserved as address space and backed page by page. Startup commits RAM for **one**
-slot's K/V at full depth (the 8.2 GiB above) and lets the rest be filled in on demand, on the rule that not every
+slot's K/V at full depth (the 7.0 GiB above) and lets the rest be filled in on demand, on the rule that not every
 slot runs a deepest-possible conversation at once. When a slot's K/V must grow, the server frees what it can in
 order - spare buffers, then the prompt cache's least recently used RAM entries (to disk, not dropped) - and only
 if that isn't enough does the request fail cleanly, naming what it needed and what was free.
@@ -188,9 +189,6 @@ disk and gives its pages back, so the RAM a deep conversation used is lent to th
 its slot keeps its pages and pays nothing. Each switch maps fresh addresses, so a slot has a budget of switches
 that the server renews by itself: [Long uptimes](server.md#long-uptimes-the-kv-budget).
 
-The trade to know: two slots at 512k leave the prompt cache's RAM tier a few GiB smaller than one slot did - in
-exchange for conversations no longer re-reading each other's prompts.
-
 ## Recipes
 
 Change settings in `deploy/strix-server.conf` (or add the flag, e.g. `--capacity 262144`, to the command line or the
@@ -199,53 +197,58 @@ container's arguments). The numbers below are from my machine; your startup line
 ### A desktop on the same machine
 
 ```
-capacity = 262144
 prompt-cache-ram-margin-gib = 8
 ```
 
-256k tokens is still a very long context - most agent sessions never get there. Halving the context takes GPU
-buffers 84.7 down to 80.2 GiB and shrinks the biggest possible save from 8.3 to 4.2 GiB, so the startup check needs
-8 + 4.2 = 12.2 GiB; my machine has 31.4 free after loading (4.1 of it held for one deep 256k slot), so about
-15 GiB of room for the desktop and the prompt cache, and the cache backs off from the 8 GiB margin whenever the
-desktop needs more.
+With Qwen4 you can keep the full 512k context. The startup check then needs 8 + 7.0 = 15.0 GiB, and my machine has 57.7
+left after the K/V hold. That is about 50 GiB for the desktop and the prompt cache to share, and the cache backs off
+from the 8 GiB margin whenever the desktop needs more. If the desktop needs more still, `capacity = 262144` frees
+another 7 GiB.
+
+With Qwen3.8-Flash-Next, set `capacity = 262144` too: most agent sessions never go past 256k tokens, and the defaults
+leave the desktop too little.
 
 ### Another model next to strixite
 
 Take [issue #6](https://github.com/shawnshekari/strixite/issues/6)'s setup: a 27B model taking ~23 GiB on the same
-machine. At the defaults that leaves almost nothing - which is how it crashed. What fits, from the numbers above:
+machine. "Left" is what my machine has after loading and after the K/V hold, minus those 23 GiB:
 
-| settings | MemAvailable after loading, minus 23 GiB | the check needs |
+| model and settings | left | the check needs |
 |---|---|---|
-| defaults (2 x 512k) | 23.2 - 8.2 - 23 = below zero | 5 + 8.3 = 13.3 - no |
-| `capacity = 262144` | 31.4 - 4.1 - 23 = 4.3 | 5 + 4.2 = 9.2 - no |
-| `capacity = 131072` | 36.3 - 2.1 - 23 = 11.2 | 5 + 2.1 = 7.1 - **yes**, ~4 GiB to spare |
-| `capacity = 131072`, `ngram-cache-rows = 262144` | +2.9 - 23 = ~14 | 7.1 - **yes**, ~7 GiB to spare |
+| **Qwen4**, defaults (2 x 512k) | 57.7 - 23 = 34.7 | 5 + 7.0 = 12.0 - **yes**, ~23 GiB to spare |
+| Flash-Next, 2 x 512k | 23.8 - 23 = 0.8 | 5 + 8.3 = 13.3 - no |
+| Flash-Next, `capacity = 262144` | 31.4 - 23 = 8.4 | 5 + 4.2 = 9.2 - no |
+| Flash-Next, `capacity = 131072` | 36.3 - 23 = 13.3 | 5 + 2.1 = 7.1 - **yes**, ~6 GiB to spare |
 
-These assume the default two slots; if your agent doesn't need them, `total-slots = 1` frees a little more again.
+So with Qwen4 the defaults fit, and what's spare goes to the prompt cache. With Flash-Next it takes a 128k context;
+`ngram-cache-rows = 262144` then gives the prompt cache 2.9 GiB more. Keep the margin at 5 GiB either way.
 
-So: a 128k context, and keep the margin at 5 GiB. With the 8-bit KV cache (v0.4.0) the default row cache fits too;
-the small one buys more room for the prompt cache. Start the
-other model first, so strixite's startup check measures the memory that's really left. If the other model grows
-while it runs, the background check moves strixite's saved conversations to disk to make room.
+Start the other model first, so strixite's startup check measures the memory that's really left. If the other model
+grows while it runs, the background check moves strixite's saved conversations to disk to make room.
 
 ### More conversations at once
 
-Every slot at the full 512k fits up to four on 128 GB; shorter contexts fit more. What my machine showed at startup
-(8-bit K/V, 8M-row cache):
+Up to eight conversations can run at once. What my machine showed at startup with Qwen4 (8-bit K/V, 8M-row cache);
+"left" is after the K/V hold:
 
-| `total-slots` x `capacity` | GPU buffers | MemAvailable after load |
+| `total-slots` x `capacity` | GPU buffers | left |
 |---|---|---|
-| 1 x 524288 | 83.8 GiB | 24.0 |
-| **2 x 524288 (default)** | **84.7** | **23.2** |
-| 3 x 524288 | 85.6 | 22.0 |
-| 4 x 524288 | 86.4 | 21.0 |
-| 6 x 262144 | 83.6 | 27.4 |
+| 1 x 524288 | 50.8 GiB | 58.6 GiB |
+| **2 x 524288 (default)** | **51.3** | **57.7** |
+| 3 x 524288 | 51.9 | 57.5 |
+| 4 x 524288 | 52.5 | 56.5 |
+| 1 x 1048576 | 59.8 | 42.0 |
+| 2 x 1048576 | 60.3 | 40.8 |
+| 2 x 262144 | 46.8 | 65.0 |
+| 8 x 262144 | 50.2 | 61.5 |
+| 2 x 131072 | 44.6 | 69.2 |
 
-All start cleanly on my machine; raise `total-slots` in the conf and startup names the largest count that fits if
-one doesn't. Six conversations share one forward per step too, but a step with more conversations reads more expert
-weights, so beyond two or three each conversation slows - two deep ones is the honest sweet spot. Six x 256k is the
-setup for many *shallow* conversations (a few agents, lots of one-shots): the free memory above also feeds the
-prompt cache.
+All of them start cleanly; if a setting doesn't fit, startup says what would. Memory isn't what limits the number of
+conversations with Qwen4, speed is: they share one forward per step, but a step with more conversations reads more
+expert weights, so beyond two or three each one slows down. Eight at 256k is for many *shallow* conversations, such as
+a few agents and lots of one-shots.
+
+With Qwen3.8-Flash-Next, one slot of 512k takes 83.8 GiB, two take 84.7, three 85.6 and four 86.4.
 
 ### Not sure? Let it adapt
 
@@ -259,8 +262,8 @@ reaches it, while a smaller cache costs a little on every switch.
 
 ## Checking your own machine
 
-- **Before starting:** `free -g` - the "available" column is what's left for strixite. The defaults want ~111 GiB
-  available before loading.
+- **Before starting:** `free -g` - the "available" column is what's left for strixite. The defaults want about
+  75 GiB available before loading, or about 110 GiB with Qwen3.8-Flash-Next.
 - **At startup:** the `startup: memory:` line above - what was measured, what's needed. `journalctl --user -u
   strix-server.service` for the systemd unit, `podman logs` for the container.
 - **While it runs:**
@@ -285,10 +288,10 @@ The prompt cache also uses the drive the models are on. Three settings bound it:
 to leave RAM for lack of memory, (2) after sitting in RAM unused for `prompt-cache-idle-s` (3600 s - it stays in RAM
 too, so a restart can pick it up), or (3) when the server stops cleanly, newest first. Most saves are deltas: a turn
 that extends a saved conversation by up to 64k tokens (and at most a quarter of its length) stores only the new
-tokens' state - ~17 KiB each plus ~0.12 GB - not the whole conversation again. Losing what wasn't written yet (a
+tokens' state - ~14 KiB each - not the whole conversation again. Losing what wasn't written yet (a
 power cut) only means reading that prompt again.
 
-**The write budget** exists for SSD wear. Saved states are big (a 200k-token conversation is ~3.6 GB), and an agent
+**The write budget** exists for SSD wear. Saved states are big (a 200k-token conversation is ~3 GB), and an agent
 working through many conversations at once could otherwise keep the drive writing all day for little benefit. The
 budget is a bucket: it starts full (one hour's worth), refills continuously at the hourly rate, and rules (1) and
 (2) spend from it; the shutdown write is free. When it's empty, an idle write simply waits - but a conversation that
@@ -301,7 +304,7 @@ prompt cache: dropped a turn entry of 95,112 tokens, 1.7 GB (saved by Request 81
 ```
 
 A dropped conversation isn't lost work, just time: when the agent comes back to it, its prompt is read again
-(~1,600 tokens/s).
+(~3,000 tokens/s).
 
 **Why 32 GiB an hour.** I measured both sides. With 64 and no delta saves, a long session wrote 240 GB in ~3 hours
 for 3 conversations ever read back - wear for nothing. With 8, two deep agent sessions at once (~200k and ~95k
