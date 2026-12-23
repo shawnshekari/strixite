@@ -1,19 +1,21 @@
 # What the server accepts
 
 strixite's server speaks the OpenAI API on port 5300. This page covers the parts where it does something you might
-not expect: how thinking is switched and limited, the thinking nudge, prefill progress in a stream, conversations
-served together, the K/V budget behind long uptimes, resume points for edited messages, exactly what structured
-output enforces - and what it refuses - and token bias.
+not expect: how thinking is switched and limited, the thinking nudge, prefill progress in a stream, the Responses API
+and the conversations it stores, conversations served together, the K/V budget behind long uptimes, resume points for
+edited messages, exactly what structured output enforces - and what it refuses - and token bias.
 
 | endpoint | what it is |
 |---|---|
 | `POST /v1/chat/completions` | chat, with streaming, tool calls, reasoning and structured output |
 | `POST /v1/completions` | a raw prompt, no chat template (same engine, queue and prompt cache) |
+| `POST /v1/responses` | the OpenAI Responses API: items in, items out; the same path over WebSocket, where the connection keeps the conversation for `previous_response_id` |
 | `GET /v1/models` | the one served model |
 | `GET /health`, `GET /cache`, `GET /metrics` | liveness, the prompt cache's state, Prometheus counters |
 
-Every response carries a `strix` object next to `usage` with what the server did: whether thinking was `on`, `off`
-or `skipped`, a thinking budget that was hit, MTP acceptance, and the number of thinking nudges.
+The chat and completion responses carry a `strix` object next to `usage` with what the server did: whether thinking
+was `on`, `off` or `skipped`, a thinking budget that was hit, MTP acceptance, and the number of thinking nudges. A
+`/v1/responses` response carries `usage` but no `strix` object.
 
 ## Thinking
 
@@ -28,13 +30,24 @@ request turns it off. Any of these spellings works - clients differ, so the serv
 
 Two spellings that disagree (on and off, or two different budgets) are a 400, never a guess.
 
+**Reasoning effort.** `reasoning_effort` - top level, or inside `chat_template_kwargs` - sets how hard the model
+thinks, and the two models have different levels. Qwen4-35B-A3B, the default model, has `xhigh`, `high`, `low` and
+`off`, and defaults to `high`; `medium` means `high` and `minimal` means `low`, so an OpenAI client's levels all have
+a landing, and both `none` and `off` turn thinking off. Qwen3.8-Flash-Next has `xhigh` (its default; `high` means
+`xhigh`), `medium` and `low` (`minimal` means `low`), and `none` turns thinking off. On Qwen4 the switches must
+agree: `enable_thinking: false` with an effort other than `off` is a 400, as is `enable_thinking: true` with `off` -
+the two settings contradict each other.
+
 When a budget runs out, the server closes the think block itself and the model goes on to answer. Without a budget,
-thinking may use whatever `max_tokens` leaves after room for the answer (1024 tokens, or 15% of `max_tokens` if
-that's more). A request that didn't ask for thinking and whose `max_tokens` leaves no room at all is answered with
-thinking skipped, and `strix.thinking` says so.
+thinking may use whatever `max_tokens` leaves after room for the answer - 1024 tokens, or 15% of `max_tokens` if
+that's more. A request that asked for thinking by name (an effort or `enable_thinking: true`) leaves at least 64
+tokens for the answer instead of 1024, so a small `max_tokens` still thinks a little. A request that didn't ask for
+thinking and whose `max_tokens` leaves no room at all is answered with thinking skipped, and `strix.thinking` says
+so.
 
 Server setting: `thinking = off` in the config makes requests that don't say either way run without thinking. I
-measured it on terminal-bench: the model took 4-7 times as many steps and was no faster, so the shipped default is on.
+measured it on terminal-bench (Flash-Next's runs): the model took 4-7 times as many steps and was no faster, so the
+shipped default is on - for both models.
 
 Server setting: `thinking-cap = N` caps the thinking of every request that sets no budget of its own: past N tokens
 (and the end of the sentence it's in) the server closes the think block and the model answers. The shipped default
@@ -52,9 +65,9 @@ approach. It never closes the think block itself; the model decides whether to w
 - **When:** at least 25% of the last 1024 thinking tokens repeat 8-token sequences seen earlier in the same thinking,
   and the thinking is at least 3072 tokens long. It waits for a paragraph break, so it never lands mid-sentence.
 - **At most twice** per turn: a firmer second nudge if the circling goes on well past the first.
-- **How often:** rarely. On a full terminal-bench run it fired in 14 of ~550 requests, and most of those turns
-  finished thinking within ~1.4k tokens. On turns forked at the exact point it fires, no nudge meant no turn stopped
-  within 2000 more tokens; with the nudge, a quarter did.
+- **How often:** rarely. On a full terminal-bench run (Flash-Next) it fired in 14 of ~550 requests, and most of those
+  turns finished thinking within ~1.4k tokens. On turns forked at the exact point it fires (also Flash-Next), no
+  nudge meant no turn stopped within 2000 more tokens; with the nudge, a quarter did.
 - **What I tried and dropped:** nudging earlier (10% repetition from 1024 tokens) - mostly ignored; and a nudge on
   length alone - ignored, or it made the model write its answer inside the think block.
 - **Settings:** `think-nudge = on|off`, `think-nudge-rate` (0.25), `think-nudge-min-tokens` (3072). Turn it off for
@@ -87,6 +100,109 @@ the time since the prefill began. llama.cpp's server streams the same field with
 so a harness that asks llama.cpp for it (llama.cpp's own web UI does, when it streams) can ask strixite too.
 `/v1/completions` takes the flag as well (its chunks carry empty `text`); without streaming it does nothing.
 
+## The Responses API
+
+The Responses API is the shape agent clients speak when they run step by step: each step sends only what is new since
+the last one, and the server keeps the conversation between the steps. OpenCode 2 uses it - over WebSocket when the
+WebSocket connects, and over the HTTP route for the rest of a session when it would not. Under the surface it's the
+same engine: the server translates a Responses request into the chat-completions body the rest of the server already
+parses - one parser for sampling, thinking, tools and structured output - and turns the engine's output back into
+Responses events. Everything the chat route does works here: thinking, tool calls, structured output and images.
+
+Two routes, one path. Over **HTTP**, `POST /v1/responses` carries the whole conversation in one request;
+`"stream": true` answers with the same events the WebSocket route sends, one SSE frame per event, and without it the
+finished response object is the body. Over **WebSocket**, `ws://localhost:5300/v1/responses`, the conversation lives
+on the connection: the first message carries the whole input, and each step after it names the response it continues
+and carries only the items new since. One response runs at a time per connection; `response.cancel` cancels the
+running one, and any other message while one runs is refused with a 400 error event. Messages may be up to 64 MiB,
+the same bound as an HTTP request body. The request fields may sit at the top level of the message or under a
+`response` object - both shapes are in use.
+
+An HTTP request that works:
+
+```sh
+curl http://localhost:5300/v1/responses -H 'Content-Type: application/json' -d '{
+  "model": "qwen4-35b-a3b",
+  "input": "What is the capital of France?"
+}'
+```
+
+The body is the finished response object: an id (`resp_...`), a status, the output items - reasoning, message, one
+function_call per tool call, in the order the model produced them - and usage (input, output and total tokens, with
+the cached and reasoning tokens in the details).
+
+A WebSocket connection that works - a first step, then a follow-up that continues it (`resp_...` is the id from the
+first step's events):
+
+```json
+{"type": "response.create", "model": "qwen4-35b-a3b",
+ "input": "What is the capital of France?"}
+{"type": "response.create", "previous_response_id": "resp_...",
+ "input": "And of Italy?"}
+```
+
+After a tool call, the next step's `input` is the result:
+`[{"type": "function_call_output", "call_id": "call_...", "output": "..."}]`.
+
+Each event arrives as one WebSocket text message, or one SSE frame on the HTTP route: `response.created` and
+`response.in_progress` to start; then per output item `response.output_item.added`, the item's deltas -
+`response.reasoning_text.delta` for thinking, `response.output_text.delta` for the answer,
+`response.function_call_arguments.delta` for a tool call - and the matching done events; then `response.completed`,
+or `response.incomplete` when `max_output_tokens` cut the response or the client cancelled it, or `response.failed`.
+A request refused before it starts answers an error that names what was wrong and which field: an `error` event over
+WebSocket, carrying the HTTP status too, an error body over HTTP. Every event carries a `sequence_number`. A
+reasoning item carries its text in both `content` and `summary`, so a client can send it back in the next step's
+input and the chain keeps the model's own reasoning.
+
+What `previous_response_id` saves. On the wire: a step sends only its new items - a tool result, a new user message -
+instead of the whole history again. On the server: the connection stores the conversation, the prompt's tokens and
+every token the engine produced, so the next step's prompt is the stored conversation plus the new items, and the
+engine resumes the live session and prefills only what is new. An image from a stored step is kept with the
+conversation and not decoded again.
+
+How long a stored response lives: each WebSocket connection keeps the last four conversations, in its own memory.
+Nothing goes to disk, and no other connection can use them; they end with the connection, so a client that
+reconnects - or a server restart - gets `previous_response_not_found` on the next step and sends the conversation
+whole. A conversation is kept only when its response ended where the model ended its turn: a complete reply or
+finished tool calls. One cut off by `max_tokens`, a stop string, a cancel or an error keeps nothing, and its id is
+not found later.
+
+When it is unknown: a `previous_response_id` the connection doesn't know is a 400 whose error code is
+`previous_response_not_found`, and the message says to send the conversation whole. The same answer for an id whose
+response was rendered under other instructions, tools, tool_choice, reasoning or output format - a continuation must
+carry the same settings as the response it continues, so changing the effort mid-session means that step goes out
+whole once. Over HTTP, `previous_response_id` is always a 400 naming it: the stored conversations belong to a
+WebSocket connection.
+
+The fields. Accepted:
+
+- `input` (required): a string, or a list of items. A message item has role `user`, `assistant`, `system` or
+  `developer`, and content a string or parts: `input_text` / `output_text`, and `input_image` - an image as a
+  `data:` URL (the image's own bytes in the request), not a stored file id. `reasoning`, `function_call` and
+  `function_call_output` items are the shapes a client sends back from an earlier step.
+- `instructions`: a system prompt. It becomes the conversation's first system message; on a continuation it must
+  match the stored response's (it's checked as a setting, not re-rendered).
+- `tools` and `tool_choice`: function tools only, and `"auto"` or `"none"`.
+- `max_output_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `stop`: as on the chat route - `max_output_tokens`
+  is `max_tokens` there.
+- `reasoning`: `{"effort": ...}` and/or `{"max_tokens": N}` - the same thinking switches as chat completions.
+- `text`: `{"format": {"type": "json_object" | "json_schema", ...}}` - structured output.
+- `model`: any name is served; it's logged, not checked - the chat route's rule.
+- `previous_response_id`: WebSocket only.
+
+A system or developer message after the conversation started, or in a continuation, is not refused: it becomes a
+user turn that says it came from the client after the conversation started, so a client whose instruction files
+change mid-session doesn't lose its run.
+
+Ignored: `store`, `metadata`, `include` and any other field the server has no use for - ignored as on the chat
+route; `min_p` reaches the chat parser, which doesn't read it either. A response is not kept to be fetched back by
+id; `previous_response_id` is the only way to continue.
+
+Refused with a 400 naming the field: `background` set to `true`, `conversation`, `truncation` other than
+`"disabled"`, an item type outside the four above (an `item_reference`, say), a role outside the four, a content
+part type that is neither text nor `input_image`, a tool that is not a function tool (the built-in tools run on
+OpenAI's servers), a `tool_choice` that is not `"auto"` or `"none"`, and `previous_response_id` over HTTP.
+
 ## Conversations at once
 
 The server holds `total-slots` conversations at the same time (2 by default, up to 8; [how many fit a given
@@ -109,8 +225,11 @@ On this GPU, memory released and mapped again at the same virtual address can re
 error. So whenever a slot switches to a different conversation, the new conversation's K/V goes at addresses the
 process has never used. That costs no RAM, only address space, and address space is large but not endless: each
 slot gets `kv-generations` switches. The default, 0, means auto - the most, up to 1024, that fit your slots and
-capacity: 1024 at one or two slots of 512k, 1001 at three, 801 at four. The startup log prints the count. A
-conversation that continues in its slot spends nothing; only a switch does.
+capacity. The reservation takes (total-slots + 1) generations of one 512k state each and may use at most 32 TiB of
+address space: on Qwen4-35B-A3B one state is ~7 GiB, so the served two slots of 512k get the full 1024 (3 x 1024 x
+~7 GiB = ~21 TiB), one or three slots also get 1024, and four slots get 940 instead - 5 x 1024 states would need
+~35 TiB, past the ceiling. Flash-Next's
+states are larger: 1024 at one or two slots of 512k, 1001 at three, 801 at four. The startup log prints the count. A conversation that continues in its slot spends nothing; only a switch does.
 
 You don't have to restart to get the budget back. When a slot comes within `kv-renew-margin` (16) switches of its
 last, the server renews itself: it holds new requests, lets the running ones finish, writes the conversations it
@@ -194,15 +313,16 @@ bans a token and +100 all but forces it; values in between make a token more or 
 - **It biases tokens, not words.** A word usually has several tokens - with and without a leading space, in
   different cases - and can still be spelled from smaller pieces. Banning the four "Paris" tokens on "What is the
   capital of France?" gets the answer in another script: 巴黎. To keep a script out of the replies, bias every
-  token that holds one of its characters (for the CJK scripts, about 66,000 of them).
+  token that holds one of its characters (for the CJK scripts, about 66,000 of them, the same on both
+  models).
 - **A schema still wins.** With `response_format`, a token the schema doesn't allow stays out whatever its bias, and
   when every allowed token is biased down the model still picks among them.
 - **Only sampled tokens.** Text the server writes into the reply itself - the thinking nudge, the end of a thinking
   budget - is not sampled, so a bias doesn't touch it.
-- **Cost:** under 1% slower decode with a 66,000-token list, nothing measurable with a few tokens. Drafts from the
-  multi-token-prediction head stay unbiased; the server rejects a draft the biased model wouldn't pick, so the
-  output is the biased model's either way - but a token you ban that the draft head keeps proposing costs some
-  speed.
+- **Cost:** under 1% slower decode with a 66,000-token list (measured on Flash-Next: -0.6%), nothing measurable with
+  a few tokens. Drafts from the multi-token-prediction head stay unbiased; the server rejects a draft the biased
+  model wouldn't pick, so the output is the biased model's either way - but a token you ban that the draft head
+  keeps proposing costs some speed.
 
 There's no server-side default list: what to bias is the client's choice, per request.
 
