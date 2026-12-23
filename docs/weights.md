@@ -37,7 +37,12 @@ The vision tower is a separate file, `vision.strixw` (0.83 GiB, BF16), used for 
 experts, and at 8 bits they alone would fill the machine. Qwen4's experts are about a quarter of that, so all of them
 at 8 bits still leave room for two conversations of 512k tokens.
 
-**How much accuracy it costs:** @@ACCURACY
+**How much accuracy it costs:** very little. I scored 22 passages of source code, C++ headers and documentation, 512
+tokens each, with the original model in full precision and again with its weights rounded exactly as the converter does
+it. Both picked the same most-likely next token at 95.6% of the positions, and the mean KL divergence was 0.029
+([what that means](#how-much-accuracy-it-costs)). The average loss on the text itself rose from 1.119 to 1.131, about
+1%. These passages aren't the prompts used in the Flash-Next table below, so the two sets of numbers can't be compared
+with each other.
 
 The formats work the same way as Flash-Next's, which are [explained below](#the-formats-in-plain-words). `q8g128` is
 8-bit with groups of 128: 8 + 0.25 = 8.25 bits per weight.
