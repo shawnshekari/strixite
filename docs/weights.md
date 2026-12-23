@@ -33,19 +33,56 @@ The numbers below are read from the published `weights.strixw` itself (`inspect_
 
 The vision tower is a separate file, `vision.strixw` (0.83 GiB, BF16), used for image input ([images](images.md)).
 
-**Why 8-bit this time, when Flash-Next's experts are 4-bit?** Because it fits. Flash-Next has 123 B parameters of
-experts, and at 8 bits they alone would fill the machine. Qwen4's experts are about a quarter of that, so all of them
-at 8 bits still leave room for two conversations of 512k tokens.
+```mermaid
+flowchart LR
+    subgraph file["weights.strixw - 35.0 GiB"]
+        E["routed experts<br/>8-bit<br/>8 of 256 read per token"]
+        D["shared expert and dense path<br/>8-bit<br/>all read every token"]
+        X["embedding + router<br/>BF16"]
+    end
+    T["n-gram table - 10.7 GiB<br/>20.5 B params, 4-bit rows<br/>on SSD, a few rows per token"]
+```
 
-**How much accuracy it costs:** very little. I scored 22 passages of source code, C++ headers and documentation, 512
+### Why 8-bit this time, when Flash-Next's experts are 4-bit
+
+Because it fits. Flash-Next has 123 B parameters of experts, and at 8 bits they alone would fill the machine. Qwen4's
+experts are about a quarter of that, so all of them at 8 bits still leave room for two conversations of 512k tokens.
+
+Fewer bits would save memory, but they cost accuracy. I compared three versions of the experts, with everything else at
+8 bits, against the 16-bit original on 24 passages of 512 tokens (code, manual pages and the model's own answers):
+
+| routed experts | weights in memory | same top token as the original | mean KL divergence |
+|---|---|---|---|
+| **8-bit (published)** | **35.0 GiB** | **95.8%** | **0.017** |
+| 5-bit | 23.4 GiB | 94.6% | 0.031 |
+| 4-bit | 19.6 GiB | 92.3% | 0.057 |
+
+For scale, running the 16-bit weights themselves through the engine gives 0.013, because the engine rounds in other
+places too. So 8 bits is close to the best this engine can do. I haven't measured how fast the 4- and 5-bit versions
+run on a Strix Halo.
+
+- **The token embedding and the router** stay 16-bit for the same reasons as in Flash-Next: the embedding is a lookup
+  of a few rows per token, and the router is tiny and decides which experts run.
+- **The n-gram table** is 4-bit here. At 10.7 GiB it's small enough to keep in RAM if you want to
+  (`ngram-resident = on`); by default it stays on the SSD and the rows in use are cached.
+
+### How much accuracy the published weights lose
+
+Very little. In a second test, I scored 22 passages of source code, C++ headers and documentation, 512
 tokens each, with the original model in full precision and again with its weights rounded exactly as the converter does
 it. Both picked the same most-likely next token at 95.6% of the positions, and the mean KL divergence was 0.029
 ([what that means](#how-much-accuracy-it-costs)). The average loss on the text itself rose from 1.119 to 1.131, about
-1%. These passages aren't the prompts used in the Flash-Next table below, so the two sets of numbers can't be compared
-with each other.
+1%. The passages and the reference differ from the table above, and from the Flash-Next table below, so compare numbers
+only within one test.
 
-The formats work the same way as Flash-Next's, which are [explained below](#the-formats-in-plain-words). `q8g128` is
-8-bit with groups of 128: 8 + 0.25 = 8.25 bits per weight.
+The formats themselves are [explained below](#the-formats-in-plain-words).
+
+### Qwen4 in GGUF names
+
+The closest is `Q8_0`: also 8-bit, also plain round-to-nearest with no importance matrix. The layout is different,
+though. `Q8_0` keeps one scale per 32 weights and centres each group on zero (8.5 bits per weight); this keeps a scale
+and a minimum per 128 weights (8.25). If someone needs one line: *"8-bit, like Q8_0 but in its own format, 16-bit
+embedding and router, no imatrix."*
 
 ## Qwen3.8-Flash-Next
 
@@ -56,8 +93,8 @@ The short answer people usually want:
 > reads on every token is 8-bit. The token embedding and the router stay 16-bit. No calibration: plain
 > round-to-nearest.
 
-There's no single name for it, because different parts of the model get different formats on purpose. The rest of
-this page is the long answer: what each part gets and why, what the formats are, and how much accuracy it costs.
+There's no single name for it, because different parts of the model get different formats on purpose. The sections
+below are the long answer: what each part gets and why, what the formats are, and how much accuracy it costs.
 
 ### Where the bits go
 
@@ -120,18 +157,21 @@ only where they're read often:
   numbers add 32 bits per 128 weights, so it's 4 + 0.25 = **4.25 bits per weight**. This is *asymmetric*
   quantization (the minimum lets a group's range sit anywhere, not centred on zero) - in my studies it was the most
   accurate per bit; a symmetric 4-bit format lost accuracy at every group size.
-- **8-bit, groups of 64 (`q8g64`)**: the same scheme with codes 0 to 255 and groups of 64: 8 + 0.5 = **8.5 bits per
-  weight**.
+- **8-bit (`q8g64`, `q8g128`)**: the same scheme with codes 0 to 255. Groups of 64, in Flash-Next, make 8 + 0.5 =
+  **8.5 bits per weight**. Groups of 128, in Qwen4, make 8 + 0.25 = **8.25**.
+- **The n-gram tables** have a scale but no minimum: one per row of 160 values at 8 bits for Flash-Next (`q8`), one per
+  32 values at 4 bits for Qwen4 (`s4`).
 - **No calibration.** Each group's scale and minimum come from its own smallest and largest weight, and every
   weight is rounded to the nearest code - nothing is tuned on sample text. I tried calibrated 4-bit (fitting the
   rounding to activation statistics): it helped an all-4-bit layout, but stayed well below 8-bit dense parts, so the
   layout went the 8-bit route instead. Calibration may come back in a later layout.
 
-At run time, the math is done in 32-bit floats and activations are stored in BF16; the KV cache is BF16.
+At run time, the math is done in 32-bit floats and activations are stored in BF16. The KV cache is
+8-bit by default (`kv-cache = q8`).
 
 ### How much accuracy it costs
 
-From my quantization study: the original model's own forward pass in full precision, with each weight class rounded
+This is Flash-Next's. From my quantization study: the original model's own forward pass in full precision, with each weight class rounded
 exactly as the converter does it, compared with the full-precision outputs on three prompts (short, long, chat):
 
 | layout | agrees with full precision (top token, of 242 positions) | mean KL divergence |
@@ -148,7 +188,7 @@ positions are within the noise of three prompts.
 Those numbers picked the candidates; the final choice was made by using them. I ran the candidates in real agentic
 coding work, where a layout that's slightly slower but noticeably smarter wins.
 
-### If you think in GGUF names
+### Flash-Next in GGUF names
 
 The closest comparison is a 4-bit build that keeps every dense projection at 8 bits - Unsloth's GGUF builds of this
 model split it much the same way (experts at roughly 4.5 to 6 bits, every dense projection at 8). It isn't the same format, though: GGUF's

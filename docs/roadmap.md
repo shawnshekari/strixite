@@ -29,6 +29,8 @@ real use cases are what move items up.
 
 ## Next
 
+- **Keep conversations in step when several run at once**: they can fall into groups that take turns on the GPU, which
+  costs speed ([#59](https://github.com/shawnshekari/strixite/issues/59)).
 - **Hand an idle slot's memory back**: a slot keeps the K/V memory its deepest conversation used; giving it to the
   prompt cache while the slot waits would lend it back.
 - **Say why a conversation was read again**: when a client changes the start of the prompt (a tool switched on, a
@@ -43,7 +45,7 @@ Ideas I want, but that wait for evidence that they're worth their cost, or for t
 - **More conversations at once**: two slots by default; other counts fit (three and four of 512k start since
   v0.6.0, six shorter ones measured fine). Raising the default is my call, not a limit - say in an issue what you'd
   run.
-- **Changing settings without a restart**: an endpoint to change the server's settings while it runs - no 30-second
+- **Changing settings without a restart**: an endpoint to change the server's settings while it runs - no
   reload of the weights, no emptied prompt cache.
 - **Sleep mode**: after a configurable idle time, free the GPU memory and reload on the next request - for machines
   that do other things between sessions.
